@@ -322,7 +322,8 @@ def _migrate(conn) -> None:
     ① 补 projects.seq 列，并把唯一索引从 (ptype,code,disc) 换成带 seq 的四列。
        旧索引会阻止「同编号 + 同内容」的多行并存（同一项目多次返修会被吞掉），
        所以必须换掉；存量数据 seq 默认 0，组内本来就只有一行，迁移后依然唯一。
-    ② 补 users.can_audit 列（审核权限，2026-10-14 新增）。
+    ② 补 users.can_audit 列（审核权限，2026-10-14 新增）；
+       补 users.can_add_project 列（添加项目权限，2026-11-19 新增）。
     ③ 补 notification_reads.hidden 列（「清空消息中心」按人隐藏，2026-10-14 新增）。
     ④ 补 notifications.target_platform 列（全服通告按平台定向，2026-10-14 新增）。
     ⑤ 补 project_audits 的复审字段（2026-10-28 新增）：
@@ -350,6 +351,8 @@ def _migrate(conn) -> None:
     ucols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
     if ucols and "can_audit" not in ucols:
         conn.execute("ALTER TABLE users ADD COLUMN can_audit INTEGER DEFAULT 0")
+    if ucols and "can_add_project" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN can_add_project INTEGER DEFAULT 0")
     ncols = {r["name"] for r in conn.execute("PRAGMA table_info(notification_reads)")}
     if ncols and "hidden" not in ncols:
         conn.execute("ALTER TABLE notification_reads ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")

@@ -30,7 +30,8 @@ function stClass(v) {
 const ST_OPTS = [["", "（空）"], ["/", "/"], ["✅", "✅"], ["❌", "❌"]];
 function stCell(id, plat, v) {
   const s = (v == null ? "" : String(v)).trim();
-  if (!canEditPlatform(plat)) return stIcon(s);
+  // 开了「添加项目」权限 = 有项目管理权，四个平台都能直接标记
+  if (!canEditPlatform(plat) && !canAddProject()) return stIcon(s);
   const opts = ST_OPTS.map(([val, lab]) =>
     `<option value="${val}"${val === s ? " selected" : ""}>${lab}</option>`).join("");
   return `<select class="st-inline ${stClass(s)}" data-id="${id}" data-plat="${plat}" title="点击修改">${opts}</select>`;
@@ -227,7 +228,8 @@ BROWSE_COLS.forEach((c) => { COL_DEF[c[0]] = c[2]; COL_MIN[c[0]] = c[3]; });
 const PLAT_COLS = ["cell", "mol", "path", "animal"];
 
 function browseCols() {
-  return BROWSE_COLS.filter((c) => c[0] !== "ops" || isAdmin());
+  // 操作列（行内「编辑」）：管理员，或有「添加项目」权限的普通账户
+  return BROWSE_COLS.filter((c) => c[0] !== "ops" || isAdmin() || canAddProject());
 }
 
 /* 读取列宽偏好：{w: 生效宽度, man: 是否被手动调过} */
@@ -366,8 +368,8 @@ VIEWS.browse = async (root) => {
           title="${admin ? "等我复审的项目" : "等我审核的项目"}">
           <span class="aud-dot"></span>${admin ? "待复审" : "待审核"}<b id="auditCnt">${auditItems.length}</b></button>` : ""}
         <button class="btn btn-ghost btn-sm" id="btnColReset" title="所有列恢复默认宽度">重置列宽</button>
-        ${admin ? `
-          <button class="btn btn-ghost btn-sm" id="btnExportAll">导出整库</button>
+        ${(admin || canAddProject()) ? `
+          ${admin ? `<button class="btn btn-ghost btn-sm" id="btnExportAll">导出整库</button>` : ""}
           <button class="btn btn-primary btn-sm" id="btnNew">新增项目</button>`
         : `<span class="ro-tag">只读浏览</span>`}
       </div>
@@ -437,7 +439,7 @@ VIEWS.browse = async (root) => {
               <td><span class="price-cell" title="${esc(r.extra)}">${price}</span></td>
               <td><span class="note-cell${noteHot ? " note-repair" : ""}" title="${esc(note)}">${esc(note) || "—"}</span></td>
               <td><span class="date-cell">${esc(r.send_date) || "—"}</span></td>
-              ${admin ? `<td class="ops-cell">
+              ${(admin || canAddProject()) ? `<td class="ops-cell">
                 <button class="btn btn-ghost btn-sm btn-icon" data-edit="${r.id}" title="编辑">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
                 </button>
@@ -537,8 +539,10 @@ VIEWS.browse = async (root) => {
   if (canAudit) {
     $("#btnAudits").addEventListener("click", () => pendingAuditsDialog());
   }
-  if (admin) {
+  if (canAddProject()) {
     $("#btnNew").addEventListener("click", () => editProject(null, load));
+  }
+  if (admin) {
     $("#btnExportAll").addEventListener("click", async () => {
       const target = await askExportTarget("整库汇总表");
       if (!target) return;
@@ -846,7 +850,7 @@ function editProject(id, reload) {
         </div>
         <div class="field" style="margin-top:14px"><label>备注</label>
           <input class="input" id="f_note" value="${esc(data.note)}"></div>`,
-      footer: `${isNew ? "" : '<button class="btn btn-danger" data-del>删除</button>'}<span style="flex:1"></span>
+      footer: `${(isNew || !isAdmin()) ? "" : '<button class="btn btn-danger" data-del>删除</button>'}<span style="flex:1"></span>
         <button class="btn btn-ghost" data-close>取消</button>
         <button class="btn btn-primary" data-save>保存</button>`,
       onMount(root) {
@@ -2230,7 +2234,9 @@ VIEWS.users = async (root) => {
     <div class="notice info">
       <span>👥</span>
       <div><b>管理员</b>可管理项目库、导入导出数据、管理账号；<b>普通用户</b>只能填报本平台。
-       「<b>开启审核</b>」后，该账号可复核结项项目并收到审核提醒。
+       「<b>开启审核</b>」后，该账号可复核结项项目并收到审核提醒；
+       「<b>添加项目</b>」后，该账号可在项目库里新增、编辑项目并标记各平台完成情况
+       （删除 / 导入导出仍只有管理员能做）。
        通知与审核记录中显示<b>姓名</b>，建议为每个账号填写。</div>
     </div>
     <div class="card">
@@ -2243,6 +2249,7 @@ VIEWS.users = async (root) => {
             <th style="width:150px">用户名</th><th style="width:130px">姓名</th>
             <th style="width:110px">角色</th><th style="width:120px">所属平台</th>
             <th style="width:130px">审核功能</th>
+            <th style="width:130px">添加项目</th>
             <th style="width:90px">状态</th><th style="width:150px">上次登录</th>
             <th style="width:230px">操作</th>
           </tr></thead>
@@ -2266,6 +2273,12 @@ VIEWS.users = async (root) => {
                      data-audit-user="${u.id}" data-on="${u.can_audit ? 1 : 0}"
                      title="${u.can_audit ? "点击取消审核功能" : "点击开启审核功能"}">
                      ${u.can_audit ? "审核员 ✓" : "开启审核"}</button>`}</td>
+              <td>${u.role === "admin"
+                ? '<span style="color:var(--text3);font-size:12px">—</span>'
+                : `<button class="btn btn-sm ${u.can_add_project ? "btn-green" : "btn-ghost"}"
+                     data-addproj-user="${u.id}" data-on="${u.can_add_project ? 1 : 0}"
+                     title="${u.can_add_project ? "点击取消添加项目权限" : "点击开启添加项目权限"}">
+                     ${u.can_add_project ? "可添加 ✓" : "开启添加"}</button>`}</td>
               <td>${u.active ? '<span class="st done">正常</span>' : '<span class="st undone">停用</span>'}</td>
               <td>${esc(u.last_login || "—")}</td>
               <td>
@@ -2294,6 +2307,17 @@ VIEWS.users = async (root) => {
       go("users");
     } catch (e) { toast(e.message, "error"); }
   }));
+  $$("[data-addproj-user]").forEach((b) => b.addEventListener("click", async () => {
+    const uid = b.dataset.addprojUser;
+    const on = b.dataset.on === "1";
+    const u = users.find((x) => String(x.id) === String(uid)) || {};
+    if (!on && !confirm(`给「${personLabel(u)}」开启添加项目权限？\n\n开启后该账号可在项目库里新增、编辑项目，并标记各平台完成情况（删除 / 导入导出仍只有管理员能做）。`)) return;
+    try {
+      await api("/api/users/" + uid, { method: "PUT", body: { can_add_project: !on } });
+      toast(on ? "已取消添加项目权限" : "已开启添加项目权限");
+      go("users");
+    } catch (e) { toast(e.message, "error"); }
+  }));
   $$("[data-edit]").forEach((b) => b.addEventListener("click", () => {
     const u = users.find((x) => x.id === Number(b.dataset.edit));
     editUserDialog(u, u.id === meId);
@@ -2317,7 +2341,7 @@ VIEWS.users = async (root) => {
   }));
 };
 
-function rolePlatformFields(role, platform, canAudit) {
+function rolePlatformFields(role, platform, canAudit, canAdd) {
   const ro = (k) => ["ops", "design"].includes(k);
   return `
     <div class="field" style="margin-top:12px"><label>角色</label>
@@ -2338,6 +2362,14 @@ function rolePlatformFields(role, platform, canAudit) {
           <b>开启审核功能</b>：该账号可复核结项项目，并收到审核提醒。
           <span style="color:var(--text3)">（仅普通用户）</span>
         </span>
+      </label></div>
+    <div class="field" id="addField" style="margin-top:10px${role === "admin" ? ";display:none" : ""}">
+      <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer">
+        <input type="checkbox" id="u_addproj"${canAdd ? " checked" : ""} style="width:auto;margin-top:3px">
+        <span style="font-size:12.5px;color:var(--text2);line-height:1.55">
+          <b>开启添加项目</b>：该账号可在项目库里新增、编辑项目，并标记各平台完成情况。
+          <span style="color:var(--text3)">（删除 / 导入导出仍只有管理员能做；仅普通用户）</span>
+        </span>
       </label></div>`;
 }
 
@@ -2345,11 +2377,13 @@ function bindRoleToggle(root) {
   const roleSel = $("#u_role", root);
   const platField = $("#platField", root);
   const auditField = $("#auditField", root);
+  const addField = $("#addField", root);
   if (!roleSel || !platField) return;
   const sync = () => {
     const isAdmin = roleSel.value === "admin";
     platField.style.display = isAdmin ? "none" : "";
     if (auditField) auditField.style.display = isAdmin ? "none" : "";
+    if (addField) addField.style.display = isAdmin ? "none" : "";
   };
   roleSel.addEventListener("change", sync); sync();
 }
@@ -2366,7 +2400,7 @@ function newUserDialog() {
         <input class="input" id="u_display" placeholder="如：张小凡"></div>
       <div class="field" style="margin-top:12px"><label>初始密码</label>
         <input class="input" id="u_pwd" placeholder="至少 6 位"></div>
-      ${rolePlatformFields("user", "cell", false)}`,
+      ${rolePlatformFields("user", "cell", false, false)}`,
     footer: `<span style="flex:1"></span>
       <button class="btn btn-ghost" data-close>取消</button>
       <button class="btn btn-primary" data-ok>创建</button>`,
@@ -2375,6 +2409,7 @@ function newUserDialog() {
       $("[data-ok]", root).addEventListener("click", async () => {
         try {
           const auditBox = $("#u_audit", root);
+          const addBox = $("#u_addproj", root);
           await api("/api/users", {
             method: "POST",
             body: {
@@ -2384,6 +2419,7 @@ function newUserDialog() {
               role: $("#u_role", root).value,
               platform: $("#u_plat", root) ? $("#u_plat", root).value : "",
               can_audit: !!(auditBox && auditBox.checked),
+              can_add_project: !!(addBox && addBox.checked),
             },
           });
           closeModal(); toast("已创建账号"); go("users");
@@ -2404,7 +2440,7 @@ function editUserDialog(u, isSelf) {
       <div class="field" style="margin-top:12px"><label>姓名 <span style="color:var(--text3);font-weight:400">（通知与审核记录中显示）</span></label>
         <input class="input" id="e_display" value="${noNameOf(u) ? "" : esc(u.display_name)}"
           placeholder="如：张小凡"></div>
-      ${rolePlatformFields(u.role, u.platform, !!u.can_audit)}`,
+      ${rolePlatformFields(u.role, u.platform, !!u.can_audit, !!u.can_add_project)}`,
     footer: `<span style="flex:1"></span>
       <button class="btn btn-ghost" data-close>取消</button>
       <button class="btn btn-primary" data-ok>保存</button>`,
@@ -2413,6 +2449,7 @@ function editUserDialog(u, isSelf) {
       $("[data-ok]", root).addEventListener("click", async () => {
         try {
           const auditBox = $("#u_audit", root);
+          const addBox = $("#u_addproj", root);
           await api("/api/users/" + u.id, {
             method: "PUT",
             body: {
@@ -2420,6 +2457,7 @@ function editUserDialog(u, isSelf) {
               role: $("#u_role", root).value,
               platform: $("#u_plat", root) ? $("#u_plat", root).value : "",
               can_audit: !!(auditBox && auditBox.checked),
+              can_add_project: !!(addBox && addBox.checked),
             },
           });
           closeModal(); toast("已保存"); go("users");

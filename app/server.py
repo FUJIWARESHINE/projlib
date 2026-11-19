@@ -734,6 +734,16 @@ _VALID_TYPES = {k for k, _ in db.TYPES}
 
 
 def api_create_project(_q, body, ctx=None):
+    """手工新增项目。
+
+    ★ 权限不再走 ADMIN_KEY_SET：管理员，以及管理员在「用户管理」里开了
+      「添加项目」开关的普通账户都能调用（见 auth.can_add_project）。
+      这个开关同时包含编辑与平台状态标记（api_update_project /
+      api_set_platform_status 同口径），删除 / 导入 / 导出仍只给管理员。
+    """
+    user = (ctx or {}).get("user") or {}
+    if not auth.can_add_project(user):
+        return fail("没有添加项目的权限，请联系管理员开通", 403)
     ptype = str(body.get("ptype") or "").strip()
     if ptype not in _VALID_TYPES:
         return fail("请选择项目类型", 400)
@@ -754,6 +764,15 @@ def api_create_project(_q, body, ctx=None):
 
 
 def api_update_project(_q, body, pid, ctx=None):
+    """编辑项目（整行字段）。
+
+    ★ 权限与「新增」同口径：管理员，或开了「添加项目」权限的普通账户
+      （auth.can_add_project）。用户管理里的这个开关就是「项目管理权」——
+      新增 + 编辑 + 标记平台状态一起给。删除仍然是管理员专属。
+    """
+    user = (ctx or {}).get("user") or {}
+    if not auth.can_add_project(user):
+        return fail("没有编辑项目的权限，请联系管理员开通", 403)
     # 归属类型可以改（项目从库存转加急等），但要挡住非法值
     ptype = str(body.get("ptype") or "").strip()
     if ptype and ptype not in _VALID_TYPES:
@@ -778,7 +797,8 @@ def api_update_project(_q, body, pid, ctx=None):
 
 def api_set_platform_status(_q, body, pid, ctx=None):
     """只改某个项目的**一个平台**状态（实验员日常填报用）。
-    服务端强制校验：只能改自己岗位的平台；运营/设计只读；管理员全平台。
+    服务端强制校验：管理员全平台；开了「添加项目」权限的账户也可标记任意平台
+    （管理权包含标记权）；其余普通账户只能改自己岗位的平台；运营/设计只读。
     只允许写 cell/mol/path/animal 四列，杜绝借此改其他字段。
 
     ★ 把最后一个平台勾成 ✅ 时**不再自动发审核通知**：
@@ -794,7 +814,7 @@ def api_set_platform_status(_q, body, pid, ctx=None):
         return fail("请选择平台", 400)
     if value not in ("", "/", "✅", "❌"):
         return fail("请选择有效状态", 400)
-    if not auth.can_edit_platform(user, plat):
+    if not (auth.can_edit_platform(user, plat) or auth.can_add_project(user)):
         return fail("没有该平台的填报权限", 403)
     before = db.get_project(pid)
     if not before:
@@ -1018,8 +1038,14 @@ def api_create_user(_q, body):
                 display_name=body.get("display_name"),
                 platform=(body.get("platform") or "").strip(),
             )
+            # 新建时就把权限带上：审核功能 / 添加项目（都只对普通用户有意义）
+            flags = {}
             if body.get("can_audit"):
-                auth.update_user(user["id"], can_audit=True)
+                flags["can_audit"] = True
+            if body.get("can_add_project"):
+                flags["can_add_project"] = True
+            if flags:
+                auth.update_user(user["id"], **flags)
                 user = auth.get_user(user["id"])
         return ok({"user": user})
     except Exception as exc:  # noqa: BLE001
@@ -1027,7 +1053,7 @@ def api_create_user(_q, body):
 
 
 def api_update_user(_q, body, uid):
-    """管理员修改账号：显示名 / 角色 / 岗位 / 启用状态 / 密码。"""
+    """管理员修改账号：显示名 / 角色 / 岗位 / 启用状态 / 审核权限 / 添加项目权限。"""
     try:
         if body.get("password"):
             auth.set_user_password(uid, body["password"])
@@ -1042,6 +1068,8 @@ def api_update_user(_q, body, uid):
             fields["active"] = bool(body["active"])
         if "can_audit" in body:
             fields["can_audit"] = bool(body["can_audit"])
+        if "can_add_project" in body:
+            fields["can_add_project"] = bool(body["can_add_project"])
         if fields:
             auth.update_user(uid, **fields)
         return ok({"user": auth.get_user(uid)})
@@ -1751,8 +1779,11 @@ PUBLIC_KEY_SET = {"/api/auth/status", "/api/auth/register",
 ADMIN_KEY_SET = {
     ("/api/users", "GET"), ("/api/users", "POST"),
     ("/api/users/*", "PUT"), ("/api/users/*", "DELETE"),
-    ("/api/projects", "POST"),
-    ("/api/projects/*", "PUT"), ("/api/projects/*", "DELETE"),
+    # ★ POST /api/projects（新增）、PUT /api/projects/<id>（编辑）都不在管理员集合里：
+    #   普通账户只要被管理员开了「添加项目」权限也能用（含平台状态标记），
+    #   鉴权在 api_create_project / api_update_project 内部按 auth.can_add_project 判断。
+    #   删除 / 批量删除 / 清空 / 导入 / 导出仍是管理员专属。
+    ("/api/projects/*", "DELETE"),
     ("/api/projects/delete", "POST"), ("/api/projects/clear", "POST"),
     ("/api/import/preview", "POST"), ("/api/import/run", "POST"),
     ("/api/import/path", "POST"),

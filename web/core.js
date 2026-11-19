@@ -110,6 +110,10 @@ function noNameOf(u) {
 }
 function myPlatform() { return (state.me && state.me.platform) || ""; }
 function isReadonly() { return !isAdmin() && !!(state.me && state.me.readonly); }
+/* 能否「新增项目」：管理员恒可；普通账户要看管理员有没有在用户管理里开权限。 */
+function canAddProject() {
+  return isAdmin() || !!(state.me && state.me.can_add_project);
+}
 function canEditPlatform(p) {
   if (isAdmin()) return true;
   if (isReadonly()) return false;

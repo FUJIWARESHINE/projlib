@@ -132,11 +132,16 @@ def create_admin(username: str, password: str, display_name: str = "") -> dict:
 
 
 def update_user(uid: int, display_name: str = None, platform: str = None,
-                role: str = None, active: bool = None, can_audit: bool = None) -> dict:
-    """管理员修改账号信息（显示名 / 岗位 / 角色 / 启用状态 / 审核权限）。未传的字段不动。
+                role: str = None, active: bool = None, can_audit: bool = None,
+                can_add_project: bool = None) -> dict:
+    """管理员修改账号信息（显示名 / 岗位 / 角色 / 启用状态 / 审核权限 / 添加项目权限）。
 
     can_audit（拥有审核功能）只对普通用户有意义：项目结项后由这些账号复核，
     复核完成后系统会给管理员发「某某某已审核完成，请复审」。管理员恒为 0。
+
+    can_add_project（项目管理权）同样只对普通用户有意义：开启后能在项目库里
+    新增、编辑项目，并标记各平台的完成情况（cell/mol/path/animal）；
+    删除 / 批量删除 / 导入 / 导出仍是管理员专属。管理员恒为 0。
     """
     with db.tx() as conn:
         row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
@@ -157,8 +162,11 @@ def update_user(uid: int, display_name: str = None, platform: str = None,
         new_active = row.get("active", 1) if active is None else (1 if active else 0)
         cur_audit = int(row.get("can_audit") or 0)
         new_audit = cur_audit if can_audit is None else (1 if can_audit else 0)
+        cur_add = int(row.get("can_add_project") or 0)
+        new_add = cur_add if can_add_project is None else (1 if can_add_project else 0)
         if new_role == ROLE_ADMIN:
             new_audit = 0                     # 管理员不需要「审核员」身份，本身就能复审
+            new_add = 0                       # 管理员本来就能添加项目，不留标记
         # 不允许停用最后一个启用中的管理员
         if new_role != ROLE_ADMIN or not new_active:
             admins = conn.execute(
@@ -168,8 +176,9 @@ def update_user(uid: int, display_name: str = None, platform: str = None,
             if losing and admins == 0:
                 raise ValueError("至少保留一个启用中的管理员")
         conn.execute(
-            "UPDATE users SET display_name=?, platform=?, role=?, active=?, can_audit=? WHERE id=?",
-            (new_name, new_plat, new_role, new_active, new_audit, uid))
+            "UPDATE users SET display_name=?, platform=?, role=?, active=?, "
+            "can_audit=?, can_add_project=? WHERE id=?",
+            (new_name, new_plat, new_role, new_active, new_audit, new_add, uid))
     return get_user(uid)
 
 
@@ -197,6 +206,7 @@ def _public(row: dict) -> dict:
         "platform_name": db.SIGNUP_LABEL.get(plat, "全部平台"),
         "readonly": plat in db.READONLY_PLATFORMS,
         "can_audit": bool(row.get("can_audit") or 0),
+        "can_add_project": bool(row.get("can_add_project") or 0),
         "active": bool(row.get("active", 1)),
         "created_at": row.get("created_at") or "",
         "last_login": row.get("last_login") or "",
@@ -316,3 +326,20 @@ def can_edit_platform(user, platform: str) -> bool:
     if up in db.READONLY_PLATFORMS:
         return False
     return up == platform
+
+
+def can_add_project(user) -> bool:
+    """项目管理权（用户管理里的「添加项目」开关）。
+
+    - 管理员：恒可
+    - 普通账户：仅当管理员开了这个开关
+    ★ 一个开关 = 新增 + 编辑 + 标记四平台状态，三处判定同口径：
+      api_create_project（POST /api/projects）、api_update_project（PUT）、
+      api_set_platform_status（PUT /api/projects/<id>/status）。
+      删除（DELETE / 批量删 / 清空）、导入、导出仍然是管理员专属。
+    """
+    if not user:
+        return False
+    if is_admin(user):
+        return True
+    return bool(user.get("can_add_project"))
