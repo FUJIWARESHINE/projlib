@@ -33,11 +33,12 @@
   --blue-bg: rgba(10, 124, 255, .12);
   --gray-bg: rgba(118, 130, 152, .12);
 
-  /* 四大类型 */
+  /* 项目类型（新增类型时明暗两套都要补） */
   --t-real-fg: #0b8a56;   --t-real-bg: rgba(18, 160, 92, .14);
   --t-urgent-fg: #c4660a; --t-urgent-bg: rgba(240, 138, 20, .16);
   --t-stock-fg: #0a7bb0;  --t-stock-bg: rgba(20, 160, 220, .14);
   --t-repair-fg: #7a45ce; --t-repair-bg: rgba(150, 90, 230, .14);
+  --t-consumer-fg: #c2185b; --t-consumer-bg: rgba(219, 39, 119, .14);
 
   /* 基底与玻璃 */
   --toast-bg: rgba(17, 22, 33, .88);
@@ -101,6 +102,7 @@ html[data-theme="dark"] {
   --t-urgent-fg: #ffb05c; --t-urgent-bg: rgba(255, 160, 60, .16);
   --t-stock-fg: #5fc8f5;  --t-stock-bg: rgba(80, 190, 240, .16);
   --t-repair-fg: #c79bff; --t-repair-bg: rgba(170, 120, 255, .18);
+  --t-consumer-fg: #ff8ab5; --t-consumer-bg: rgba(255, 105, 160, .18);
 
   --toast-bg: rgba(46, 50, 61, .94);
   --toast-fg: #f6f8fc;
@@ -813,6 +815,7 @@ table.tbl td .code-cell {
 table.tbl td .name-cell { display: block; max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .extra-cell { display: block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text2); font-size: 12.5px; }
 .note-cell { display: block; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--text2); }
+.sales-cell { display: block; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--text2); }
 .table-wrap { overflow: auto; max-height: calc(100vh - 290px); }
 
 /* 固定列表格 */
@@ -824,6 +827,7 @@ table.tbl-fixed td.plat, table.tbl-fixed th.plat { width: auto; }
 table.tbl-fixed td .name-cell,
 table.tbl-fixed td .extra-cell,
 table.tbl-fixed td .price-cell,
+table.tbl-fixed td .sales-cell,
 table.tbl-fixed td .date-cell,
 table.tbl-fixed td .note-cell {
   display: block;
@@ -962,6 +966,7 @@ select.st-inline.st-inline-empty { color: var(--text3); opacity: .7; }
 .pill.urgent { background: var(--t-urgent-bg); color: var(--t-urgent-fg); border-color: rgba(240, 138, 20, .18); }
 .pill.stock  { background: var(--t-stock-bg);  color: var(--t-stock-fg);  border-color: rgba(20, 160, 220, .16); }
 .pill.repair { background: var(--t-repair-bg); color: var(--t-repair-fg); border-color: rgba(150, 90, 230, .16); }
+.pill.consumer { background: var(--t-consumer-bg); color: var(--t-consumer-fg); border-color: rgba(219, 39, 119, .18); }
 .pill-times {
   background: var(--amber-bg);
   color: var(--amber);
@@ -994,7 +999,9 @@ table.tbl-fixed td .name-wrap .name-cell { width: auto; flex: 1 1 auto; min-widt
 .name-wrap .pill-tosubmit { flex: 0 0 auto; margin-left: 0; }
 
 /* ================= 仪表盘 ================= */
-.kpi-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; margin-bottom: 16px; }
+/* 类型从 4 类增到 5 类后 KPI 是 6 张（总记录 + 5 类）：
+   固定 5 列会让第 6 张孤零零占一行，改成按可用宽度自动铺开。 */
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 16px; }
 .kpi {
   position: relative;
   overflow: hidden;
@@ -1039,6 +1046,7 @@ table.tbl-fixed td .name-wrap .name-cell { width: auto; flex: 1 1 auto; min-widt
 .kpi.green  { --k-glow: rgba(18, 190, 120, .62); }
 .kpi.amber  { --k-glow: rgba(250, 160, 40, .62); }
 .kpi.purple { --k-glow: rgba(150, 100, 250, .62); }
+.kpi.pink   { --k-glow: rgba(240, 80, 150, .60); }
 .kpi .k-label { position: relative; font-size: 12px; color: var(--text2); display: flex; align-items: center; gap: 6px; font-weight: 500; }
 .kpi .k-num {
   position: relative;
@@ -1205,10 +1213,12 @@ table.tbl-fixed td .name-wrap .name-cell { width: auto; flex: 1 1 auto; min-widt
 .type-chip.t-urgent.active { border-color: var(--t-urgent-fg); background: var(--t-urgent-bg); color: var(--t-urgent-fg); box-shadow: 0 0 0 3px rgba(240, 138, 20, .14); }
 .type-chip.t-stock.active  { border-color: var(--t-stock-fg);  background: var(--t-stock-bg);  color: var(--t-stock-fg);  box-shadow: 0 0 0 3px rgba(20, 160, 220, .14); }
 .type-chip.t-repair.active { border-color: var(--t-repair-fg); background: var(--t-repair-bg); color: var(--t-repair-fg); box-shadow: 0 0 0 3px rgba(150, 90, 230, .14); }
+.type-chip.t-consumer.active { border-color: var(--t-consumer-fg); background: var(--t-consumer-bg); color: var(--t-consumer-fg); box-shadow: 0 0 0 3px rgba(219, 39, 119, .14); }
 .type-chip.t-real.active .n   { color: var(--t-real-fg); }
 .type-chip.t-urgent.active .n { color: var(--t-urgent-fg); }
 .type-chip.t-stock.active .n  { color: var(--t-stock-fg); }
 .type-chip.t-repair.active .n { color: var(--t-repair-fg); }
+.type-chip.t-consumer.active .n { color: var(--t-consumer-fg); }
 
 /* 批量条 */
 .batch-bar {
@@ -1614,6 +1624,8 @@ table.tbl-fixed td .name-wrap .name-cell { width: auto; flex: 1 1 auto; min-widt
 .pc-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 
 .type-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; flex: 1 1 auto; min-height: 0; }
+/* 类型列数为奇数时（现在 5 类：真实/加急/库存/返修/C端），最后一个占满整行，不留半格空位 */
+.type-grid > .type-col:last-child:nth-child(odd) { grid-column: 1 / -1; }
 .type-col {
   display: flex;
   flex-direction: column;
@@ -1638,6 +1650,7 @@ table.tbl-fixed td .name-wrap .name-cell { width: auto; flex: 1 1 auto; min-widt
 .type-col.t-urgent .type-col-head { box-shadow: inset 0 2px 0 var(--t-urgent-fg); }
 .type-col.t-stock  .type-col-head { box-shadow: inset 0 2px 0 var(--t-stock-fg); }
 .type-col.t-repair .type-col-head { box-shadow: inset 0 2px 0 var(--t-repair-fg); }
+.type-col.t-consumer .type-col-head { box-shadow: inset 0 2px 0 var(--t-consumer-fg); }
 .type-col-count { font-size: 11.5px; color: var(--text3); font-variant-numeric: tabular-nums; }
 .type-col-list { flex: 1 1 auto; min-height: 0; padding: 4px; overflow-y: auto; }
 .type-empty { padding: 14px 4px; text-align: center; font-size: 12px; color: var(--text3); opacity: .65; }
@@ -1687,6 +1700,7 @@ table.tbl-fixed td .name-wrap .name-cell { width: auto; flex: 1 1 auto; min-widt
 .er-type.t-urgent { background: var(--t-urgent-bg); color: var(--t-urgent-fg); }
 .er-type.t-stock  { background: var(--t-stock-bg);  color: var(--t-stock-fg); }
 .er-type.t-repair { background: var(--t-repair-bg); color: var(--t-repair-fg); }
+.er-type.t-consumer { background: var(--t-consumer-bg); color: var(--t-consumer-fg); }
 .er-name { margin-top: 3px; font-size: 11.5px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .er-unmatched { color: var(--red); }
 .er-foot { display: flex; align-items: center; gap: 8px; margin-top: 3px; }

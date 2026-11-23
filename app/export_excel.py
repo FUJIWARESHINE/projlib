@@ -245,9 +245,9 @@ def _export_dir() -> str:
 FULL_HEADERS = [
     "项目类型", "项目编号", "项目名",
     "细胞", "分子", "病理", "动物",
-    "报价 / 返修要求", "报价(元)", "孙审核", "徐审核", "发送日期", "备注",
+    "报价 / 返修要求", "报价(元)", "孙审核", "徐审核", "发送日期", "销售", "备注",
 ]
-FULL_WIDTHS = [11, 13, 46, 8, 8, 8, 8, 26, 12, 9, 9, 13, 22]
+FULL_WIDTHS = [11, 13, 46, 8, 8, 8, 8, 26, 12, 9, 9, 13, 12, 22]
 
 
 def export_all(ptype: str = "") -> str:
@@ -277,7 +277,7 @@ def export_all(ptype: str = "") -> str:
             r.get("extra") or "",
             (r.get("price") or 0) if r.get("ptype") != "repair" else "",
             r.get("audit_sun") or "", r.get("audit_xu") or "",
-            r.get("send_date") or "", r.get("note") or "",
+            r.get("send_date") or "", r.get("sales") or "", r.get("note") or "",
         ]
         for col, value in enumerate(values, start=1):
             cell = ws.cell(row=row, column=col, value=value)
@@ -293,10 +293,11 @@ def export_all(ptype: str = "") -> str:
                 cell.number_format = "#,##0.00"
             else:
                 cell.alignment = _LEFT
-        # 行高跟着「报价 / 返修要求」和「备注」里最长的那段走，备注写多长都能看全
+        # 行高跟着「报价 / 返修要求」「销售」「备注」里最长的那段走，写多长都能看全
         # （Excel 行高上限 409 磅，超长条目也不会把表撑坏）
         lines = max(_text_lines(r.get("extra") or "", FULL_WIDTHS[7]),
-                    _text_lines(r.get("note") or "", FULL_WIDTHS[12]))
+                    _text_lines(r.get("sales") or "", FULL_WIDTHS[12]),
+                    _text_lines(r.get("note") or "", FULL_WIDTHS[13]))
         ws.row_dimensions[row].height = max(20, min(409, lines * 14 + 6))
     suffix = f"_{db.TYPE_NAME[ptype]}" if ptype in db.TYPE_NAME else ""
     path = os.path.join(_export_dir(), f"项目库导出{suffix}_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
@@ -417,12 +418,15 @@ M_SUB_TEXT = "C00000"
 M_PLAT_COLORS = ["1D9E75", "378ADD", "BA7517", "7F77DD"]   # 细胞/分子/病理/动物
 M_TYPE_TAG = {              # 类型标签底色
     "real": "EAF3DE", "urgent": "FAEEDA", "stock": "E6F1FB", "repair": "FCEBEB",
+    "consumer": "FCE7F3",
 }
-M_TYPE_TEXT = {"real": "3B6D11", "urgent": "854F0B", "stock": "185FA5", "repair": "A32D2D"}
+M_TYPE_TEXT = {"real": "3B6D11", "urgent": "854F0B", "stock": "185FA5", "repair": "A32D2D",
+               "consumer": "9D174D"}
 # 数据区降噪（2026-10-12）：参与情况的「√」只上平台字色、不铺底色；
 # 「未完成 / 库中未找到」只上字色、不铺底色（仅「已完成」保留浅绿底）。
 # A 列大栏名（竖向四大模块）
-M_BLOCK_LABELS = {"real": "真实", "urgent": "加急", "stock": "库存", "repair": "返修"}
+M_BLOCK_LABELS = {"real": "真实", "urgent": "加急", "stock": "库存", "repair": "返修",
+                  "consumer": "C端"}
 
 M_WIDTHS = [7, 15, 42, 12, 10, 10, 10, 10, 13]
 

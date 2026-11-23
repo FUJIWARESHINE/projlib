@@ -20,9 +20,16 @@ const state = {
            scrollT: 0 },
 };
 
-const TYPE_CLASS = { real: "t-real", urgent: "t-urgent", stock: "t-stock", repair: "t-repair" };
-const TYPE_PILL = { real: "real", urgent: "urgent", stock: "stock", repair: "repair" };
-const TYPE_LABEL = { real: "真实", urgent: "加急", stock: "库存", repair: "返修" };
+/* 项目类型：与后端 db.TYPES 一一对应（新增类型时两边同步加）。
+   MONTH_TYPES 是「月末填报」的类型列顺序，短标签用在这里。 */
+const TYPE_CLASS = { real: "t-real", urgent: "t-urgent", stock: "t-stock", repair: "t-repair",
+                     consumer: "t-consumer" };
+const TYPE_PILL = { real: "real", urgent: "urgent", stock: "stock", repair: "repair",
+                    consumer: "consumer" };
+const TYPE_LABEL = { real: "真实", urgent: "加急", stock: "库存", repair: "返修",
+                     consumer: "C端" };
+const MONTH_TYPES = [["real", "真实"], ["urgent", "加急"], ["stock", "库存"],
+                     ["repair", "返修"], ["consumer", "C端"]];
 const PLATFORM_LABEL = { cell: "细胞", mol: "分子", path: "病理", animal: "动物",
                           ops: "运营", design: "设计" };
 

@@ -13,11 +13,13 @@ from datetime import datetime
 APP_NAME = "ProjectLibrary"
 
 # 项目类型（与源 xlsx 的 sheet 一一对应；real 为「真实项目」，导出的第一栏）
+# ★ 2026-11-23：新增 consumer「C端项目」，排在最后（各处的类型顺序都以本表为准）
 TYPES = [
     ("real", "真实项目"),
     ("urgent", "加急项目"),
     ("stock", "库存项目"),
     ("repair", "返修项目"),
+    ("consumer", "C端项目"),
 ]
 TYPE_NAME = dict(TYPES)
 TYPE_ORDER = {k: i for i, (k, _) in enumerate(TYPES)}
@@ -27,6 +29,7 @@ EXPORT_GROUPS = [
     ("real", "真实", ["real"]),
     ("pack", "压缩包", ["urgent", "stock"]),
     ("repair", "返修", ["repair"]),
+    ("consumer", "C端", ["consumer"]),
 ]
 # 类型 -> 所属大栏
 GROUP_OF_TYPE = {t: g for g, _label, members in EXPORT_GROUPS for t in members}
@@ -98,7 +101,7 @@ AUDITORS = [("audit_sun", "孙"), ("audit_xu", "徐")]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ptype TEXT NOT NULL,                 -- urgent / stock / repair
+  ptype TEXT NOT NULL,                 -- real / urgent / stock / repair / consumer
   code TEXT NOT NULL,                  -- 项目编号（A 列）
   name TEXT,                           -- 项目名（B 列）
   src_row INTEGER DEFAULT 0,           -- 源 xlsx 行号（保序）
@@ -111,6 +114,7 @@ CREATE TABLE IF NOT EXISTS projects(
   audit_sun TEXT DEFAULT '',           -- 孙审核
   audit_xu TEXT DEFAULT '',            -- 徐审核
   send_date TEXT DEFAULT '',           -- 发送日期
+  sales TEXT DEFAULT '',               -- 销售（2026-11-23 新增，排在备注前一项）
   note TEXT DEFAULT '',                -- 程序内备注
   disc TEXT DEFAULT '',                -- 分组标识（同类型+编号下，用该列内容区分多行）
   seq INTEGER NOT NULL DEFAULT 0,      -- 同一 (类型,编号,disc) 组内的第几次出现（0 起）
@@ -338,6 +342,7 @@ def _migrate(conn) -> None:
        空值 = 还没人提交。存量单子里 pending / audited / done 都是老流程自动生单的，
        相当于早就提交过了，回填成 created_at，免得界面上显示成「未提交」。
        draft 本来就还没提交，保持空值。
+    ⑧ 补 projects.sales 列（2026-11-23 新增「销售」字段）。
     """
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
     if "seq" not in cols:
@@ -382,6 +387,10 @@ def _migrate(conn) -> None:
     #    用 updated_at 兜底，实在没有就填当前时间；只填空值，天然幂等，
     #    不会把已有的真实加入时间覆盖掉。
     pcols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
+    # ⑧ 补 projects.sales 列（2026-11-23 新增「销售」字段，位置在备注前一项）。
+    #    老库没有该列，ALTER 后默认空串；导入源表也不再覆盖它（见 upsert_projects_bulk）。
+    if pcols and "sales" not in pcols:
+        conn.execute("ALTER TABLE projects ADD COLUMN sales TEXT DEFAULT ''")
     if "created_at" in pcols:
         conn.execute(
             "UPDATE projects SET created_at = "
@@ -411,6 +420,12 @@ _CODE_KEYS = ("UPPER(SUBSTR(code,1,1))", "LENGTH(code)", "UPPER(code)")
 # 兜底，保证老数据也能按日期排，不会整批挤到一端。
 _JOIN_AT = "COALESCE(NULLIF(created_at,''), NULLIF(updated_at,''), '')"
 
+# 类型排序表达式：**由 TYPES 生成**，新增类型时不用再回来改 SQL
+#   （真实 0 → 加急 1 → 库存 2 → 返修 3 → C端 4，未知类型排最后）
+_TYPE_RANK_SQL = "CASE ptype " + " ".join(
+    f"WHEN '{k}' THEN {i}" for i, (k, _l) in enumerate(TYPES)
+) + f" ELSE {len(TYPES)} END"
+
 
 def _order_sql(sort: str, direction: str, group: str = "type") -> str:
     """排序 SQL。
@@ -427,8 +442,7 @@ def _order_sql(sort: str, direction: str, group: str = "type") -> str:
     grouped = str(group).lower() != "all"
     head = ""
     if grouped:
-        head = ("CASE ptype WHEN 'real' THEN 0 WHEN 'urgent' THEN 1 "
-                "WHEN 'stock' THEN 2 ELSE 3 END, ")
+        head = f"{_TYPE_RANK_SQL}, "
     s = str(sort).lower()
     if s == "created":
         # 显式按加入日期：所有类型组内都按入库时间（方向由正序 / 倒序决定）
@@ -465,9 +479,10 @@ def list_projects(ptype: str = "", search: str = "", platform: str = "",
         where.append("ptype=?")
         args.append(ptype)
     if search:
-        where.append("(code LIKE ? OR name LIKE ? OR extra LIKE ?)")
+        # 销售列也参与搜索（业务常按销售名找项目）
+        where.append("(code LIKE ? OR name LIKE ? OR extra LIKE ? OR COALESCE(sales,'') LIKE ?)")
         like = f"%{search}%"
-        args += [like, like, like]
+        args += [like, like, like, like]
     if platform and status:
         col_map = {"cell": "cell", "mol": "mol", "path": "path", "animal": "animal"}
         c = col_map.get(platform)
@@ -499,8 +514,7 @@ def list_projects(ptype: str = "", search: str = "", platform: str = "",
 
 def all_projects(ptype: str = "") -> list:
     where, args = ("WHERE ptype=?" if ptype else ""), ([ptype] if ptype else [])
-    order = ("ORDER BY CASE ptype WHEN 'real' THEN 0 WHEN 'urgent' THEN 1 "
-             "WHEN 'stock' THEN 2 ELSE 3 END, src_row, id")
+    order = f"ORDER BY {_TYPE_RANK_SQL}, src_row, id"
     with tx() as conn:
         rows = conn.execute(
             f"SELECT * FROM projects {where} {order}", args
@@ -612,8 +626,9 @@ def upsert_projects_bulk(rows: list) -> tuple:
             "audit_sun": str(payload.get("audit_sun") or ""),
             "audit_xu": str(payload.get("audit_xu") or ""),
             "send_date": str(payload.get("send_date") or ""),
+            "sales": str(payload.get("sales") or ""),
             "note": str(payload.get("note") or ""),
-        }))
+        }, "sales" in payload))
     if not prepared:
         return 0, 0, []
 
@@ -621,18 +636,21 @@ def upsert_projects_bulk(rows: list) -> tuple:
     created_items = []
     now = _now()
     cols = ("name", "src_row", "cell", "mol", "path", "animal",
-            "extra", "price", "audit_sun", "audit_xu", "send_date", "note")
+            "extra", "price", "audit_sun", "audit_xu", "send_date", "sales", "note")
     with tx() as conn:
-        for ptype, code, disc, seq, fields in prepared:
+        for ptype, code, disc, seq, fields, has_sales in prepared:
             row = conn.execute(
                 "SELECT id FROM projects WHERE ptype=? AND code=? AND disc=? AND seq=?",
                 (ptype, code, disc, seq),
             ).fetchone()
             if row:
-                sets = ", ".join(f"{k}=?" for k in cols)
+                # ★ sales 是程序内字段、源表里没有：导入时不带这个键就**保留库里的值**，
+                #   否则每次导入都会把手工填的销售清空（其余字段源表是权威，照旧覆盖）。
+                upd = cols if has_sales else tuple(k for k in cols if k != "sales")
+                sets = ", ".join(f"{k}=?" for k in upd)
                 conn.execute(
                     f"UPDATE projects SET {sets}, updated_at=? WHERE id=?",
-                    [fields[k] for k in cols] + [now, row["id"]],
+                    [fields[k] for k in upd] + [now, row["id"]],
                 )
                 updated += 1
             else:
@@ -674,8 +692,10 @@ def upsert_project(payload: dict) -> int:
         "audit_sun": str(payload.get("audit_sun") or ""),
         "audit_xu": str(payload.get("audit_xu") or ""),
         "send_date": str(payload.get("send_date") or ""),
+        "sales": str(payload.get("sales") or ""),
         "note": str(payload.get("note") or ""),
     }
+    has_sales = "sales" in payload
     with tx() as conn:
         # 手工新增且没带源表行号：排到该类型末尾（src_row=0 会冲到列表最前面，
         # 让人误以为「没入库」或「排序乱了」）
@@ -691,8 +711,11 @@ def upsert_project(payload: dict) -> int:
             (ptype, code, disc, seq),
         ).fetchone()
         if row:
-            sets = ", ".join(f"{k}=?" for k in fields if k not in ("ptype", "code", "disc"))
-            args = [fields[k] for k in fields if k not in ("ptype", "code", "disc")]
+            upd = [k for k in fields if k not in ("ptype", "code", "disc")]
+            if not has_sales:
+                upd = [k for k in upd if k != "sales"]     # 没传就不动库里的销售值
+            sets = ", ".join(f"{k}=?" for k in upd)
+            args = [fields[k] for k in upd]
             conn.execute(
                 f"UPDATE projects SET {sets}, updated_at=? WHERE id=?",
                 args + [_now(), row["id"]],
@@ -715,7 +738,7 @@ def update_project(pid: int, payload: dict) -> None:
     冲突；月末填报里引用了该编号的记录也一并跟着换类型/编号（冲突则跳过）。
     """
     allowed = ["name", "cell", "mol", "path", "animal", "extra", "price",
-               "audit_sun", "audit_xu", "send_date", "note"]
+               "audit_sun", "audit_xu", "send_date", "sales", "note"]
     with tx() as conn:
         row = conn.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
         if not row:

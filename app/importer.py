@@ -23,6 +23,8 @@ SHEET_TYPE_RULES = [
     ("加急", "urgent"),
     ("返修", "repair"),
     ("库存", "stock"),
+    ("C端", "consumer"),     # 2026-11-23 新增类型，sheet 名如「C端」「C端项目」
+    ("C 端", "consumer"),
 ]
 
 PRICE_RE = re.compile(r"(\d+(?:\.\d+)?)")
@@ -178,7 +180,7 @@ def import_workbook(path: str, mode: str = "upsert", source_label: str = "") -> 
     parsed = parse_workbook(path)
     data = parsed["data"]
     if not data:
-        return {"ok": False, "error": "未识别到任何 sheet（应包含 真实 / 加急 / 返修 / 库存 类）"}
+        return {"ok": False, "error": "未识别到任何 sheet（应包含 真实 / 加急 / 返修 / 库存 / C端 类）"}
 
     created = updated = 0
     repeat_groups = {}

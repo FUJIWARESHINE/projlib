@@ -38,7 +38,7 @@ function stCell(id, plat, v) {
 }
 
 function typePill(ptype) {
-  const label = { real: "真实", urgent: "加急", stock: "库存", repair: "返修" }[ptype] || ptype;
+  const label = TYPE_LABEL[ptype] || ptype;
   return `<span class="pill ${TYPE_PILL[ptype] || ""}">${esc(label)}</span>`;
 }
 
@@ -118,9 +118,10 @@ VIEWS.dashboard = async (root) => {
   const d = state.dash;
 
   const kpis = [
-    { cls: "", label: "项目总记录", num: d.total, sub: "真实 + 加急 + 库存 + 返修" },
+    { cls: "", label: "项目总记录", num: d.total, sub: "真实 + 加急 + 库存 + 返修 + C端" },
     ...d.by_type.map((t) => ({
-      cls: { real: "green", urgent: "amber", stock: "", repair: "purple" }[t.key] || "",
+      cls: { real: "green", urgent: "amber", stock: "", repair: "purple",
+             consumer: "pink" }[t.key] || "",
       label: t.label, num: t.count,
       sub: `${t.done} 项全平台完成`,
     })),
@@ -219,6 +220,7 @@ const BROWSE_COLS = [
   ["path", "病理", 74, 52],
   ["animal", "动物", 74, 52],
   ["price", "报价", 110, 72],
+  ["sales", "销售", 110, 66],
   ["note", "备注", 190, 80],
   ["date", "发送日期", 100, 76],
   ["ops", "操作", 76, 60],
@@ -437,6 +439,7 @@ VIEWS.browse = async (root) => {
                 submitTag(r, !!d.can_submit_audit)}</div></td>
               ${PLAT_COLS.map((p) => `<td class="plat">${stCell(r.id, p, r[p])}</td>`).join("")}
               <td><span class="price-cell" title="${esc(r.extra)}">${price}</span></td>
+              <td><span class="sales-cell" title="${esc(r.sales)}">${esc(r.sales) || "—"}</span></td>
               <td><span class="note-cell${noteHot ? " note-repair" : ""}" title="${esc(note)}">${esc(note) || "—"}</span></td>
               <td><span class="date-cell">${esc(r.send_date) || "—"}</span></td>
               ${(admin || canAddProject()) ? `<td class="ops-cell">
@@ -802,7 +805,7 @@ function debounce(fn, ms) {
 function editProject(id, reload) {
   const isNew = id == null;
   const row = isNew
-    ? { ptype: state.browse.ptype || "urgent", code: "", name: "", cell: "", mol: "", path: "", animal: "", extra: "", price: 0, audit_sun: "", audit_xu: "", send_date: "", note: "" }
+    ? { ptype: state.browse.ptype || "urgent", code: "", name: "", cell: "", mol: "", path: "", animal: "", extra: "", price: 0, audit_sun: "", audit_xu: "", send_date: "", sales: "", note: "" }
     : null;
 
   const doOpen = (data) => {
@@ -848,6 +851,8 @@ function editProject(id, reload) {
           <div class="field"><label>发送日期</label>
             <input class="input" id="f_date" value="${esc(data.send_date)}" placeholder="2026.1.16"></div>
         </div>
+        <div class="field" style="margin-top:14px"><label>销售</label>
+          <input class="input" id="f_sales" value="${esc(data.sales || "")}" placeholder="填写销售人员 / 渠道"></div>
         <div class="field" style="margin-top:14px"><label>备注</label>
           <input class="input" id="f_note" value="${esc(data.note)}"></div>`,
       footer: `${(isNew || !isAdmin()) ? "" : '<button class="btn btn-danger" data-del>删除</button>'}<span style="flex:1"></span>
@@ -978,7 +983,8 @@ function editProject(id, reload) {
             extra: ptypeNow === "repair" ? reqsText() : $("#f_extra").value,
             price: parseFloat($("#f_price").value) || 0,
             audit_sun: $("#f_sun").value, audit_xu: $("#f_xu").value,
-            send_date: $("#f_date").value.trim(), note: $("#f_note").value,
+            send_date: $("#f_date").value.trim(), sales: $("#f_sales").value.trim(),
+            note: $("#f_note").value,
           };
           if (!payload.code) return toast("项目编号不能为空", "warn");
           try {
@@ -990,7 +996,7 @@ function editProject(id, reload) {
                 + `&search=${encodeURIComponent(payload.code)}&page_size=200`);
               const same = (chk.data.rows || []).filter((r) => r.code === payload.code);
               if (same.length) {
-                const zh = { real: "真实", urgent: "加急", stock: "库存", repair: "返修" }[payload.ptype] || payload.ptype;
+                const zh = TYPE_LABEL[payload.ptype] || payload.ptype;
                 const ok2 = confirm(`「${payload.code}」在「${zh}」下已经有 ${same.length} 条记录。\n\n`
                   + `· 若只是想改归属/内容：取消，然后编辑原记录（列表右侧的铅笔按钮）。\n`
                   + `· 若确实要再记一条（如再次返修）：确定，会追加为新的第 ${same.length + 1} 条。`);
@@ -1091,7 +1097,7 @@ VIEWS.import = async (root) => {
   });
 
   function showImported(d) {
-    const labelMap = { real: "真实", urgent: "加急", stock: "库存", repair: "返修" };
+    const labelMap = TYPE_LABEL;
     const reps = Object.entries(d.repeats || {});
     const repTip = reps.length
       ? `<div class="hint" style="margin-top:8px">其中 ${reps.length} 个编号出现多次，已全部保留：
@@ -1138,7 +1144,7 @@ VIEWS.import = async (root) => {
   }
 
   function renderPreview(data) {
-    const labelMap = { real: "真实", urgent: "加急", stock: "库存", repair: "返修" };
+    const labelMap = TYPE_LABEL;
     $("#previewCard").style.display = "";
     const sheets = data.sheets || [];
     const total = Object.values(data.by_type || {}).reduce((a, b) => a + b, 0);
@@ -1388,7 +1394,7 @@ window.addEventListener("resize", debounce(equalizeCards, 200));
 
 function platCard(p, d, locked) {
   const canEdit = p.can_edit && !locked;
-  const TYPES = [["real", "真实"], ["urgent", "加急"], ["stock", "库存"], ["repair", "返修"]];
+  const TYPES = MONTH_TYPES;
   return `
     <div class="card plat-card" data-platform="${p.key}" data-canedit="${canEdit ? 1 : 0}">
       <div class="plat-card-head" data-p="${p.key}">
@@ -1399,7 +1405,7 @@ function platCard(p, d, locked) {
         ${canEdit
           ? `<span class="pc-acts">
                <button class="btn btn-ghost btn-sm" data-editcodes="${p.key}"
-                       title="把本平台四类编号列出来一起改">编辑编号</button>
+                       title="把本平台各类编号列出来一起改">编辑编号</button>
                <button class="btn btn-ghost btn-sm" data-addplat="${p.key}">+ 添加编号</button>
              </span>`
           : `<span class="pc-lock">${locked ? "已锁定" : (p.can_edit ? "" : "只读")}</span>`}
@@ -1529,9 +1535,9 @@ document.addEventListener("drop", async (e) => {
   } catch (err) { toast(err.message, "error"); }
 });
 
-/* 添加 / 编辑某平台当月填报的编号 —— 同一个弹窗（四类并列），两种模式：
+/* 添加 / 编辑某平台当月填报的编号 —— 同一个弹窗（各类并列），两种模式：
      mode = "add"  空白起手，提交走 POST（只增不改，已存在的自动跳过）
-     mode = "edit" **四类现有编号全部回填**，提交走 PUT（整平台同步）：
+     mode = "edit" **各类现有编号全部回填**，提交走 PUT（整平台同步）：
                    框里是什么就存成什么 —— 删掉的行 = 移除该编号、
                    剪切到别的类型框 = 改归类、新加一行 = 新增。
                    所以不用一条一条点铅笔。
@@ -1540,7 +1546,7 @@ function entryCodesDialog(platform, mode) {
   const M = state.month;
   const editing = mode === "edit";
   const platLabel = PLATFORM_LABEL[platform] || platform;
-  const TYPES = [["real", "真实"], ["urgent", "加急"], ["stock", "库存"], ["repair", "返修"]];
+  const TYPES = MONTH_TYPES;
 
   // 现有填报（edit 模式用于回填与变更比对；add 模式为空）
   const plat = editing
@@ -1561,8 +1567,8 @@ function entryCodesDialog(platform, mode) {
     body: `
       <div class="notice info" style="margin-bottom:14px"><span>${editing ? "✏️" : "💡"}</span>
         <div>${editing
-          ? `四类编号已全部列出，直接修改后保存：删除即移除，剪切到别的类型即改归类。`
-          : `向 <b>${esc(platLabel)}</b> 平台一次性添加当月完成的编号：<b>四类可同时填写</b>，
+          ? `各类编号已全部列出，直接修改后保存：删除即移除，剪切到别的类型即改归类。`
+          : `向 <b>${esc(platLabel)}</b> 平台一次性添加当月完成的编号：<b>各类可同时填写</b>，
              哪个类型下有编号就填在对应框里（用不到的留空即可）。`}
           <br>每行一个编号，也可用逗号 / 空格分隔；编号不区分大小写（填 <code>a384</code> 也能匹配到 <code>A384</code>）。
           <br><b>编号必须带字母前缀</b>，如 <code>A539</code>；只写数字（<code>539</code>）保存时会提示补全。</div></div>
@@ -1706,7 +1712,7 @@ function editEntryDialog(entryId) {
   const canPlats = d.platforms.filter((p) => p.can_edit);
   if (!canPlats.length) return toast("你没有该平台板块的编辑权限", "error");
 
-  const TYPES = [["real", "真实"], ["urgent", "加急"], ["stock", "库存"], ["repair", "返修"]];
+  const TYPES = MONTH_TYPES;
   const platOpts = canPlats.map((p) =>
     `<option value="${p.key}"${p.key === platKey ? " selected" : ""}>${esc(p.label)}</option>`).join("");
 
