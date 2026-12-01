@@ -163,6 +163,29 @@ function money(v) {
 }
 
 /* ------------------------------------------------ Toast */
+/* 复制到剪贴板：优先用 Clipboard API，失败回退 execCommand（老内核 / 非安全上下文也能用） */
+function copyText(text) {
+  const s = String(text == null ? "" : text);
+  if (!s) return Promise.reject(new Error("没有可复制的内容"));
+  const fallback = () => new Promise((resolve, reject) => {
+    const ta = document.createElement("textarea");
+    ta.value = s;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:-1000px;left:-1000px;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, s.length);
+    let done = false;
+    try { done = document.execCommand("copy"); } catch (e) { done = false; }
+    ta.remove();
+    done ? resolve(true) : reject(new Error("浏览器不允许复制，请手动选中复制"));
+  });
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(s).catch(fallback);
+  }
+  return fallback();
+}
+
 function toast(msg, kind = "success", ms = 2600) {
   const wrap = $("#toastWrap");
   const el = document.createElement("div");

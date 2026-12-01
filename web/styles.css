@@ -1454,10 +1454,17 @@ table.tbl-fixed td .name-wrap .name-cell { width: auto; flex: 1 1 auto; min-widt
 .section-title { display: flex; align-items: center; gap: 8px; margin: 4px 0 2px; font-size: 13px; font-weight: 700; color: var(--text); }
 
 /* ================= 设置 / 导入 ================= */
-.settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+/* 设置页：通栏单列，卡内再分左右两栏 —— 卡片高矮不齐时不会出现大片空洞 */
+.settings-grid { display: grid; grid-template-columns: 1fr; gap: 16px; align-items: start; }
+.set-2col { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 28px; align-items: start; }
+@media (max-width: 900px) { .set-2col { grid-template-columns: 1fr; gap: 16px; } }
+.set-notes { margin: 0; padding-left: 18px; color: var(--text2); font-size: 12.5px; line-height: 2; }
+.set-notes li { margin: 0; }
+.set-notes li + li { margin-top: 2px; }
+.set-notes code { font-size: 12px; }
 .kv { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px dashed var(--border); font-size: 13px; }
 .kv:last-child { border-bottom: none; }
-.kv .k { color: var(--text2); }
+.kv .k { color: var(--text2); flex: 0 0 auto; white-space: nowrap; }
 
 .drop-zone {
   padding: 22px;

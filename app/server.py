@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -1621,6 +1622,144 @@ def api_package(_q, _b):
     return ok({"path": path, "name": name})
 
 
+# ============================================================================
+# WPS 插件对接（/api/sync/*）：用 API Key 鉴权，不依赖登录态 / Cookie
+#   · 插件窗格是 file:// 来源，浏览器会发 Origin: null，所以 CORS 只能用 *
+#   · 只开放三件事：连通性检查、表单字典、批量新增；不给改 / 删权限
+#   · 密钥存在 settings.sync_api_key，由 tools/sync_key.py 手动生成
+# ============================================================================
+SYNC_PREFIX = "/api/sync/"
+# 密钥管理是给「设置」页用的，走正常登录鉴权，不能被 _run_sync 拦住
+SYNC_ADMIN_PREFIX = "/api/sync/key"
+_SYNC_PLATFORM_STATUS = {"", "/", "✅", "❌"}
+
+
+def _sync_key() -> str:
+    return str(db.get_settings().get("sync_api_key") or "").strip()
+
+
+def _sync_platform(v) -> str:
+    s = str(v or "").strip()
+    return s if s in _SYNC_PLATFORM_STATUS else ""
+
+
+def sync_ping_payload() -> dict:
+    info = db.data_info()
+    return {"ok": True, "app": "projlib",
+            "project_count": int(info.get("total") or 0),
+            "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def sync_meta_payload() -> dict:
+    return {"ok": True,
+            "types": [{"key": k, "label": v} for k, v in db.TYPES],
+            "platforms": [{"key": k, "label": v} for k, v in db.PLATFORMS],
+            "status_options": ["", "/", "✅", "❌"],
+            "code_hint": "项目编号必须以字母开头，例如 A539"}
+
+
+def sync_create_projects(body: dict) -> dict:
+    """插件批量新增项目。
+
+    ★ 必须自己判重：db.upsert_project() 在「不带 seq 且该组已存在」时会新增一行
+      （seq+1），直接循环调用会让同一编号在库里翻倍。
+      这里按 (ptype, code) 先批量查一遍，已存在的标 duplicate 且不入库、不改价。
+    """
+    items = body.get("items")
+    if not isinstance(items, list) or not items:
+        return {"ok": False, "error": "没有要提交的项目", "_status": 400}
+    if len(items) > 20:
+        return {"ok": False, "error": "一次最多提交 20 条", "_status": 400}
+
+    # 批量判重（编号忽略大小写，与库里口径一致）
+    by_type: dict = {}
+    for it in items:
+        if isinstance(it, dict):
+            by_type.setdefault(str(it.get("ptype") or "").strip(), []).append(
+                str(it.get("code") or "").strip())
+    existing: dict = {}
+    for ptype, codes in by_type.items():
+        if ptype not in _VALID_TYPES:
+            continue
+        for row in db.find_by_codes(ptype, [c for c in codes if c]):
+            existing[(ptype, str(row["code"]).upper())] = row
+
+    results = []
+    created = duplicate = invalid = 0
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            results.append({"index": idx, "status": "invalid", "error": "数据格式错误"})
+            invalid += 1
+            continue
+        ptype = str(it.get("ptype") or "").strip()
+        code = str(it.get("code") or "").strip().upper()
+        if ptype not in _VALID_TYPES:
+            results.append({"index": idx, "status": "invalid", "error": "请选择项目类型"})
+            invalid += 1
+            continue
+        if not code:
+            results.append({"index": idx, "status": "invalid", "error": "项目编号不能为空"})
+            invalid += 1
+            continue
+        if not re.match(r"^[A-Za-z]", code):
+            results.append({"index": idx, "status": "invalid",
+                            "error": "项目编号必须以字母开头，例如 A539"})
+            invalid += 1
+            continue
+        if (ptype, code) in existing:
+            results.append({"index": idx, "status": "duplicate",
+                            "id": int(existing[(ptype, code)]["id"]),
+                            "error": "编号 %s 已在库中，已跳过" % code})
+            duplicate += 1
+            continue
+        try:
+            price = float(it.get("price") or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        payload = {
+            "ptype": ptype, "code": code,
+            "name": str(it.get("name") or "").strip(),
+            "price": price,
+            "extra": str(it.get("extra") or "").strip(),
+            "note": str(it.get("note") or "").strip(),
+            "sales": str(it.get("sales") or "").strip(),
+            "cell": _sync_platform(it.get("cell")),
+            "mol": _sync_platform(it.get("mol")),
+            "path": _sync_platform(it.get("path")),
+            "animal": _sync_platform(it.get("animal")),
+        }
+        try:
+            pid = db.upsert_project(payload)
+        except Exception as exc:  # noqa: BLE001
+            results.append({"index": idx, "status": "invalid", "error": str(exc)})
+            invalid += 1
+            continue
+        existing[(ptype, code)] = {"id": pid, "code": code}
+        results.append({"index": idx, "status": "created", "id": int(pid)})
+        created += 1
+
+    return {"ok": True, "results": results,
+            "created": created, "duplicate": duplicate, "invalid": invalid}
+
+
+# ---- 同步密钥管理（登录 + 管理员，走正常鉴权，不进 _run_sync）----------------
+def _new_sync_key() -> str:
+    return "qsk_" + secrets.token_hex(16)
+
+
+def api_sync_key_get(_q, _b):
+    key = _sync_key()
+    return ok({"key": key, "exists": bool(key)})
+
+
+def api_sync_key_rotate(_q, _b):
+    """生成 / 重新生成同步密钥。旧密钥立刻失效，插件需要重新填。"""
+    key = _new_sync_key()
+    db.update_settings({"sync_api_key": key})
+    print("[sync] 同步密钥已重新生成", file=sys.stderr, flush=True)
+    return ok({"key": key, "exists": True})
+
+
 ROUTES = [
     # ---- 认证
     ("GET", re.compile(r"^/api/auth/status$"), api_auth_status),
@@ -1665,6 +1804,9 @@ ROUTES = [
     ("POST", re.compile(r"^/api/months/(\d+)/export$"), api_month_export),
     ("GET", re.compile(r"^/api/settings$"), api_get_settings),
     ("PUT", re.compile(r"^/api/settings$"), api_update_settings),
+    # ---- WPS 插件同步密钥（仅管理员）
+    ("GET", re.compile(r"^/api/sync/key$"), api_sync_key_get),
+    ("POST", re.compile(r"^/api/sync/key/rotate$"), api_sync_key_rotate),
     # ---- 工作日志（所有登录用户可用；数据按个人隔离）
     ("GET", re.compile(r"^/api/worklogs$"), api_worklogs_list),
     ("POST", re.compile(r"^/api/worklogs$"), api_worklog_create),
@@ -1797,6 +1939,8 @@ ADMIN_KEY_SET = {
     ("/api/months/*/export", "POST"),
     # 设置 / 系统维护：与侧边栏一致，仅管理员可见可用
     ("/api/settings", "GET"), ("/api/settings", "PUT"),
+    # WPS 插件同步密钥：查看 / 重置只给管理员（插件本身用 X-Api-Key，不走这里）
+    ("/api/sync/key", "GET"), ("/api/sync/key/rotate", "POST"),
     ("/api/system/info", "GET"),
     ("/api/system/open", "POST"), ("/api/system/data-dir", "GET"),
     # 数据库备份：配置、手动备份、恢复、删除、下载、目录浏览，全部只给管理员
@@ -1823,11 +1967,26 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
+        for k, v in self._cors_headers():
+            self.send_header(k, v)
         self.end_headers()
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _cors_headers(self):
+        """只对插件对接接口开放跨域。窗格是 file:// 来源（Origin: null），所以用 *；
+        鉴权靠 X-Api-Key，不依赖 Cookie，因此不开 Allow-Credentials。"""
+        if not str(self.path).startswith(SYNC_PREFIX):
+            return []
+        return [
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Headers", "Content-Type, X-Api-Key"),
+            ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+            ("Access-Control-Max-Age", "600"),
+            ("Vary", "Origin"),
+        ]
 
     def _json(self, status: int, payload):
         self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -1873,9 +2032,31 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _run_sync(self, method: str, path: str):
+        """WPS 插件专用入口：只认 X-Api-Key，不参与登录/权限体系。"""
+        body = self._read_body() if method in ("POST", "PUT") else {}
+        want = _sync_key()
+        if not want:
+            return self._json(503, {"ok": False,
+                                    "error": "服务端尚未生成同步密钥，请先运行 tools/sync_key.py"})
+        got = str(self.headers.get("X-Api-Key") or "").strip()
+        if not got or got != want:
+            return self._json(401, {"ok": False, "error": "同步密钥无效"})
+        if method == "GET" and path == SYNC_PREFIX + "ping":
+            return self._json(200, sync_ping_payload())
+        if method == "GET" and path == SYNC_PREFIX + "meta":
+            return self._json(200, sync_meta_payload())
+        if method == "POST" and path == SYNC_PREFIX + "projects":
+            payload = sync_create_projects(body)
+            status = int(payload.pop("_status", 200))
+            return self._json(status, payload)
+        return self._json(404, {"ok": False, "error": "接口不存在"})
+
     def _run(self, method: str):
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if path.startswith(SYNC_PREFIX) and not path.startswith(SYNC_ADMIN_PREFIX):
+            return self._run_sync(method, path)
         body = self._read_body() if method != "GET" else {}
         try:
             result = dispatch(method, path, parse_qs(parsed.query), body,
@@ -1914,6 +2095,17 @@ class Handler(BaseHTTPRequestHandler):
         if token or clear:
             return self._json_cookie(code, payload, token=token, clear=clear)
         return self._json(code, payload)
+
+    def do_OPTIONS(self):
+        """WPS 插件发 JSON + 自定义头会先来一次预检。"""
+        if str(self.path).startswith(SYNC_PREFIX):
+            self.send_response(204)
+            for k, v in self._cors_headers():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._json(405, {"ok": False, "error": "不支持的方法"})
 
     def do_GET(self):
         parsed = urlparse(self.path)

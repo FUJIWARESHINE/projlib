@@ -2598,24 +2598,65 @@ VIEWS.settings = async (root) => {
       <div class="card" style="margin:0">
         <div class="card-head"><h3>导出设置</h3></div>
         <div class="card-body">
-          <div class="field"><label>Excel 导出目录（留空＝数据目录下的「导出」文件夹）</label>
-            <input class="input" id="s_dir" value="${esc(s.export_dir || "")}" placeholder="/data/导出"></div>
-          <div class="hint">导出的汇总 Excel 会保存在服务器上的这个目录里（形如 <code>/data/导出</code>）。留空则用默认位置。</div>
-          <div style="margin-top:16px"><button class="btn btn-primary" id="btnSave">保存设置</button></div>
+          <div class="set-2col">
+            <div>
+              <div class="field"><label>Excel 导出目录（留空＝数据目录下的「导出」文件夹）</label>
+                <input class="input" id="s_dir" value="${esc(s.export_dir || "")}" placeholder="/data/导出"></div>
+              <div style="margin-top:14px"><button class="btn btn-primary" id="btnSave">保存设置</button></div>
+            </div>
+            <div class="hint" style="margin-top:0">导出的汇总 Excel 会保存在服务器上的这个目录里（形如 <code>/data/导出</code>）。<br>留空则用默认位置，不需要改就保持空白。</div>
+          </div>
+        </div>
+      </div>
+      <div class="card" style="margin:0">
+        <div class="card-head">
+          <h3>WPS 插件对接</h3>
+          <span class="badge off" id="syncKeyBadge">—</span>
+        </div>
+        <div class="card-body">
+          <div class="set-2col">
+            <div>
+              <div class="field"><label>项目库地址</label>
+                <div class="bk-dirrow">
+                  <input class="input" id="syncUrl" readonly spellcheck="false" autocomplete="off">
+                  <button class="btn btn-ghost" id="syncCopyUrl">复制</button>
+                </div>
+              </div>
+              <div class="field" style="margin-top:12px"><label>同步密钥</label>
+                <div class="bk-dirrow">
+                  <input class="input" id="syncKey" readonly spellcheck="false" autocomplete="off" placeholder="尚未生成，点下面的按钮">
+                  <button class="btn btn-ghost" id="syncCopyKey">复制</button>
+                </div>
+              </div>
+              <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+                <button class="btn btn-primary" id="syncGenKey">生成 / 重新生成密钥</button>
+                <span class="hint" style="margin:0">重新生成后旧密钥立即失效</span>
+              </div>
+            </div>
+            <ul class="set-notes">
+              <li>WPS 里「报价工具 → 同步到库」，把上面两项填进插件。</li>
+              <li>插件和本服务在<b>同一台电脑</b>时，地址就用上面这个。</li>
+              <li>WPS 在<b>别的电脑</b>时，地址改成服务器的局域网地址，如 <code>192.168.31.100:8775</code>（带不带 <code>http://</code> 都行）。</li>
+              <li>本卡片<b>仅管理员可见</b>；密钥等同写权限，请勿外发。</li>
+            </ul>
+          </div>
         </div>
       </div>
       <div class="card" style="margin:0">
         <div class="card-head"><h3>数据维护</h3></div>
         <div class="card-body">
-          <div id="sysInfo" class="loading">加载中…</div>
-          <div class="divider"></div>
-          <div style="display:flex;gap:10px;flex-wrap:wrap">
-            <button class="btn btn-ghost" id="btnOpenData">查看数据目录</button>
-            <button class="btn btn-ghost" id="btnBackup">备份数据库</button>
-            <button class="btn btn-danger" id="btnClearLib">清空项目库</button>
+          <div class="set-2col">
+            <div id="sysInfo" class="loading">加载中…</div>
+            <div>
+              <div style="display:flex;gap:10px;flex-wrap:wrap">
+                <button class="btn btn-ghost" id="btnOpenData">查看数据目录</button>
+                <button class="btn btn-ghost" id="btnBackup">备份数据库</button>
+                <button class="btn btn-danger" id="btnClearLib">清空项目库</button>
+              </div>
+              <div class="hint" style="margin-top:12px">数据保存在服务器上，重启不丢失。</div>
+              <div class="hint" style="margin-top:6px">「清空项目库」只删除项目数据，<b>不影响</b>账号、设置与月末统计。</div>
+            </div>
           </div>
-          <div class="hint" style="margin-top:10px">数据保存在服务器上，重启不丢失。</div>
-          <div class="hint" style="margin-top:6px">「清空项目库」只删除项目数据，<b>不影响</b>账号、设置与月末统计。</div>
         </div>
       </div>
 
@@ -2782,6 +2823,39 @@ VIEWS.settings = async (root) => {
         (d.removed && d.removed.length ? `，清理 ${d.removed.length} 份旧备份` : ""), "success", 4200);
     } catch (e) { toast(e.message, "error"); }
     btn.disabled = false; btn.textContent = "立即备份";
+  });
+
+  /* ---- WPS 插件对接：地址 + 密钥 ---- */
+  const applySyncKey = (d) => {
+    const k = (d && d.key) || "";
+    $("#syncKey").value = k;
+    const badge = $("#syncKeyBadge");
+    badge.textContent = k ? "已启用" : "未生成";
+    badge.className = "badge " + (k ? "on" : "off");
+  };
+  $("#syncUrl").value = location.origin;
+  api("/api/sync/key").then((res) => applySyncKey(res.data)).catch(() => {
+    const badge = $("#syncKeyBadge");
+    badge.textContent = "读取失败"; badge.className = "badge off";
+  });
+  $("#syncCopyUrl").addEventListener("click", () => {
+    copyText($("#syncUrl").value).then(() => toast("地址已复制")).catch((e) => toast(e.message, "error"));
+  });
+  $("#syncCopyKey").addEventListener("click", () => {
+    if (!$("#syncKey").value) return toast("还没有生成密钥", "error");
+    copyText($("#syncKey").value).then(() => toast("密钥已复制")).catch((e) => toast(e.message, "error"));
+  });
+  $("#syncGenKey").addEventListener("click", async () => {
+    if ($("#syncKey").value &&
+        !confirm("重新生成后旧密钥立即失效，WPS 插件里必须重新填新密钥。\n\n确定重新生成？")) return;
+    const btn = $("#syncGenKey");
+    btn.disabled = true; btn.textContent = "生成中…";
+    try {
+      const res = await api("/api/sync/key/rotate", { method: "POST", body: {} });
+      applySyncKey(res.data);
+      toast("新密钥已生成，复制到插件里即可", "success", 3600);
+    } catch (e) { toast(e.message, "error"); }
+    btn.disabled = false; btn.textContent = "生成 / 重新生成密钥";
   });
 
   /* ---- 其它卡片 ---- */
