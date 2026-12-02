@@ -42,6 +42,15 @@ function typePill(ptype) {
   return `<span class="pill ${TYPE_PILL[ptype] || ""}">${esc(label)}</span>`;
 }
 
+/* 「已完成」荧光标签：贴在编号后面，扫一眼就能挑出已经做完的项目。
+   判定口径与后端 db.project_status 完全一致 —— 至少设计了 1 个平台（≠ "/"），
+   且参与的平台全部打成 ✅；只填 "/" 的行不算完成。 */
+const DONE_PILL = '<span class="pill pill-done" title="该项目所有参与的平台都已打勾 ✅">已完成</span>';
+function isRowCompleted(r) {
+  const designed = PLAT_COLS.filter((p) => String(r[p] || "").trim() !== "/");
+  return designed.length > 0 && designed.every((p) => String(r[p] || "").trim() === "✅");
+}
+
 /* ------------------------------------------------ 导出（本机 / 服务器 二选一） */
 /* 让浏览器把服务器上的文件保存到「当前这台电脑」的下载目录 */
 function triggerDownload(path, name) {
@@ -213,7 +222,7 @@ function platRow(p) {
    存 localStorage["projlib.col_w"]（只记录手动调过的列）。 */
 const BROWSE_COLS = [
   ["type", "类型", 76, 56],
-  ["code", "编号", 104, 72],
+  ["code", "编号", 128, 84],
   ["name", "项目名", 360, 120],
   ["cell", "细胞", 74, 52],
   ["mol", "分子", 74, 52],
@@ -431,10 +440,11 @@ VIEWS.browse = async (root) => {
               const noteHot = r.ptype === "repair" && !!String(note || "").trim();
               return `<tr data-id="${r.id}">
               <td>${typePill(r.ptype)}</td>
-              <td><span class="code-cell">${esc(r.code)}</span>${
+              <td><div class="code-wrap"><span class="code-cell" title="${esc(r.code)}">${esc(r.code)}</span><span class="done-slot">${
+                r.completed ? DONE_PILL : ""}</span>${
                 (r.seq || 0) > 0
                   ? `<span class="pill pill-times" title="同编号的第 ${r.seq + 1} 条记录">×${r.seq + 1}</span>`
-                  : ""}</td>
+                  : ""}</div></td>
               <td><div class="name-wrap"><span class="name-cell" title="${esc(r.name)}">${esc(r.name)}</span>${
                 submitTag(r, !!d.can_submit_audit)}</div></td>
               ${PLAT_COLS.map((p) => `<td class="plat">${stCell(r.id, p, r[p])}</td>`).join("")}
@@ -494,6 +504,11 @@ VIEWS.browse = async (root) => {
           const res = await api(`/api/projects/${id}/status`, { method: "PUT", body: { platform: plat, value: v } });
           const row = (B.data.rows || []).find((x) => String(x.id) === String(id));
           if (row) row[plat] = v;                       // 同步本地数据，避免整页重载
+          // 「已完成」荧光标签跟着最后一个勾实时出现 / 消失（不整页重载）
+          if (row) {
+            const slot = sel.closest("tr")?.querySelector(".done-slot");
+            if (slot) slot.innerHTML = isRowCompleted(row) ? DONE_PILL : "";
+          }
           sel.classList.remove("st-inline-empty", "st-inline-done", "st-inline-undone", "st-inline-none");
           sel.classList.add(stClass(v));
           toast("已更新");

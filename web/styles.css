@@ -979,6 +979,48 @@ select.st-inline.st-inline-empty { color: var(--text3); opacity: .7; }
 .pill.admin { background: rgba(108, 92, 255, .16); color: var(--accent); }
 .pill.warn  { background: var(--amber-bg); color: var(--amber); }
 
+/* 「已完成」荧光标签：贴在编号后面，一眼扫过去就能挑出做完的项目。
+   荧光绿渐变 + 多层外发光，明亮 / 暗黑两套主题下都用同一套亮色（暗底上更跳）。
+   ⚠️ 位置不能只靠 margin 撑：编号列窄，做成 flex 让编号自己省略、标签永远完整。 */
+.pill.pill-done {
+  flex: 0 0 auto;
+  padding: 0 7px;
+  line-height: 16px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .2px;
+  color: #073b12;
+  background: linear-gradient(135deg, #e2ff5c 0%, #93ff62 52%, #35e06c 100%);
+  border-color: rgba(52, 224, 106, .58);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, .55);
+  box-shadow:
+    0 0 0 1px rgba(150, 255, 140, .38),
+    0 0 8px rgba(126, 255, 96, .85),
+    0 0 16px rgba(70, 230, 110, .45),
+    inset 0 0 7px rgba(255, 255, 255, .72);
+}
+html[data-theme="dark"] .pill.pill-done {
+  color: #052a0d;
+  box-shadow:
+    0 0 0 1px rgba(170, 255, 160, .42),
+    0 0 10px rgba(140, 255, 110, .95),
+    0 0 22px rgba(80, 240, 120, .6),
+    inset 0 0 7px rgba(255, 255, 255, .65);
+}
+
+/* 编号格：编号 + 已完成标签 + ×N 排一行；编号过长先省略（title 里有全称） */
+.code-wrap { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.code-wrap .pill { margin-left: 0; }
+.code-wrap .code-cell {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.done-slot { display: inline-flex; align-items: center; flex: 0 0 auto; }
+.done-slot:empty { display: none; }
+
 /* 「项目已完成、还没提交审核」的小标签：项目名右侧 / 待审核弹窗里都用它。
    有提交权限时渲染成 <button>，点一下就补提交（通知审核员复核）。 */
 .pill.pill-tosubmit {

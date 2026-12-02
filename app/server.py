@@ -720,6 +720,9 @@ def api_list_projects(query, _b, ctx=None):
         a = amap.get((r.get("ptype") or "", str(r.get("code") or "").upper())) or {}
         r["audit_status"] = a.get("status") or ""
         r["audit_id"] = int(a.get("id") or 0)
+        # 「整项已做完」判定统一走 db.project_status 的口径（设计了 ≥1 个平台且全部 ✅），
+        # 表头编号后面的「已完成」荧光标签直接用它，别再在前端另写一套规则。
+        r["completed"] = db.project_status(r)["completed"]
     data["can_submit_audit"] = _can_submit_audit(user)
     return ok(data)
 
