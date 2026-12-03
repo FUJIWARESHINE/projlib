@@ -204,7 +204,7 @@ CREATE TABLE IF NOT EXISTS worklogs(
 CREATE INDEX IF NOT EXISTS ix_worklogs_user_date ON worklogs(user_id, log_date);
 
 -- 站内通知（消息中心）：按「角色」广播，已读状态按用户存。
---   target_role='user'   → 发给所有普通账户（管理员新增项目入库时）
+--   target_role='user'   → 发给所有普通账户（管理员新增项目入库时，真实/加急/返修/C端都会弹横幅，库存只留未读）
 --   target_role='admin'  → 发给所有管理员（项目结项 / 审核完成时）
 --   target_platform      → 按平台再收窄一层受众（**仅全服通告用**，见下）
 --   popup=1 → 目标用户登录后弹「闪烁流光横幅」；popup=0 → 只在消息中心显示未读。
@@ -598,8 +598,10 @@ def upsert_projects_bulk(rows: list) -> tuple:
       - 源表里两行完全相同的内容 → seq 不同 → 两行都保留；
       - 同一份文件重复导入 → seq 相同 → 覆盖更新，不会翻倍。
     返回 (created, updated, created_items)：
-      created_items = [{"ptype":..., "code":...}, ...] 本次**新增**的行，
-      供上层（导入接口）生成「xx项目已入库」通知。
+      created_items = [{"ptype":..., "code":..., "name":..., "cell":..., "mol":...,
+                        "path":..., "animal":...}, ...] 本次**新增**的行，
+      供上层（导入接口）生成「xx项目已入库」通知 —— 带上四平台状态，
+      通知才能按「状态为 "/" 的平台不打扰」的规则算受众（见 server._live_platforms）。
     """
     if not rows:
         return 0, 0, []
@@ -664,7 +666,11 @@ def upsert_projects_bulk(rows: list) -> tuple:
                     [ptype, code, disc, seq] + [fields[k] for k in cols] + [now, now],
                 )
                 created += 1
-                created_items.append({"ptype": ptype, "code": code, "name": fields["name"]})
+                created_items.append({
+                    "ptype": ptype, "code": code, "name": fields["name"],
+                    "cell": fields["cell"], "mol": fields["mol"],
+                    "path": fields["path"], "animal": fields["animal"],
+                })
     return created, updated, created_items
 
 
@@ -1413,9 +1419,14 @@ def worklog_months(user_id: int) -> list:
 
 
 # ================================================================== 消息中心 / 站内通知
-# 规则（2026-10-14 与用户确认，2026-11-06 调整）：
-#   · 管理员新增「真实 / 加急 / 返修」项目 → 通知所有普通账户，登录时弹流光横幅；
+# 规则（2026-10-14 与用户确认，2026-11-06 / 2026-12-03 调整）：
+#   · 管理员新增「真实 / 加急 / 返修 / C端」项目（页面新增 / Excel 导入 / 插件同步
+#     三条入口同口径）→ 通知普通账户，登录时弹流光横幅；
 #     「库存」项目只进消息中心（未读），不弹横幅。
+#     ★ 2026-12-03：C端项目（consumer）与加急同口径 —— 新增后同样弹横幅提醒各平台。
+#     ★ 2026-12-03：**平台状态为 "/"（未设计）的不通知该平台** ——
+#       target_platform 只写「状态不是 "/"」的平台，那些平台的人既收不到这条消息、
+#       也不会被弹横幅；四个平台全是 "/" 时不弹横幅，只在消息中心留一条未读。
 #   · 单个平台勾成 ✅ → **不发通知**（2026-11-02 调整：避免逐平台刷屏）。
 #   · 所有被设计平台都完成（= 结项）→ **也不发通知**（2026-11-06 调整）：
 #     最后一个打勾的人会看到「项目已完成，是否提交审核通知」的弹窗，

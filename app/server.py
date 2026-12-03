@@ -155,18 +155,54 @@ def _safe_notify(fn, *args, **kw):
         return 0
 
 
-def _notify_project_added(ptype: str, code: str, name: str, created_by: int = 0) -> int:
-    """新增项目 → 通知全体普通账户。
+# 新增项目时「不弹流光横幅」的类型。目前只有库存：
+# 库存体量大、经常整批入库，每来一条就弹横幅会把页面刷满，所以只在消息中心留未读。
+# 其余类型（真实 / 加急 / 返修 / **C端**）一律宽幅通知：消息中心 + 登录后弹流光横幅。
+# ★ 2026-12-03：C端项目（consumer）按用户要求与加急同等待遇 ——
+#    新增加急项目会弹窗提醒各平台，新增 C端项目同样要弹，别只默默进消息中心。
+NO_POPUP_TYPES = {"stock"}
 
-    库存项目只在消息中心留未读（不弹横幅）；真实 / 加急 / 返修会弹「流光横幅」。
+
+def _project_added_popup(ptype: str) -> bool:
+    """新增 / 导入某类型的项目时，是否要弹流光横幅（库存除外）。"""
+    return str(ptype or "") not in NO_POPUP_TYPES
+
+
+def _live_platforms(row: dict) -> list:
+    """项目里「真的要动手」的平台（细胞 / 分子 / 病理 / 动物 顺序）。
+
+    ★ 2026-12-03 用户要求：平台状态为 "/"（未设计）的，**不弹窗通知该平台**。
+      · "/"   → 未设计，这个平台不用做 → 不进通知受众；
+      · ""    → 已设计未完成（要做）→ 通知；
+      · "✅"  → 已完成（当次入库也算这条线的活儿）→ 通知；
+      · "❌"  → 未完成 → 通知。
+    返回空列表 = 四个平台全是 "/"，这次入库没有任何平台需要做。
+    """
+    return [key for key, _label in db.PLATFORMS
+            if str((row or {}).get(key) or "").strip() not in (db.ST_NONE, "／")]
+
+
+def _notify_project_added(ptype: str, code: str, name: str, created_by: int = 0,
+                          row: dict | None = None) -> int:
+    """新增项目 → 通知普通账户。
+
+    · 库存：只进消息中心，不弹横幅、不限平台（谁都能在消息中心看到）；
+    · 真实 / 加急 / 返修 / C端：弹「流光横幅」，且**只发给状态不是 "/" 的平台** ——
+      某个平台这次不用做（"/"），就不去打扰那个平台的实验员；
+    · 四个平台全是 "/"：没有平台要做，不弹横幅，只在消息中心留一条未读。
     """
     label = db.TYPE_NAME.get(ptype, ptype)
-    popup = ptype != "stock"
+    live = _live_platforms(row or {})
+    if _project_added_popup(ptype) and live:
+        popup, target = True, ",".join(live)
+    else:
+        popup, target = False, ""
     return db.add_notification(
         db.NOTIF_PROJECT_IN, db.ROLE_USER,
         f"{code} 项目已入库，请查看",
         f"{label}｜{name}" if name else label,
-        ptype=ptype, code=code, popup=popup, created_by=created_by)
+        ptype=ptype, code=code, popup=popup, created_by=created_by,
+        target_platform=target)
 
 
 def _notify_import_created(created_items: list, created_by: int = 0) -> int:
@@ -174,6 +210,8 @@ def _notify_import_created(created_items: list, created_by: int = 0) -> int:
 
     单个编号时文案就是「A539 项目已入库，请查看」；多个时变成
     「加急项目已入库 5 个，请查看」，编号清单放正文。
+    受众平台 = 该类型这批新项目里「状态不是 "/"」的平台的并集；
+    一个都没有（全是 "/"）就不弹横幅，只留消息中心未读。
     """
     if not created_items:
         return 0
@@ -189,11 +227,18 @@ def _notify_import_created(created_items: list, created_by: int = 0) -> int:
         else:
             title = f"{label}已入库 {len(items)} 个，请查看"
         body = "、".join(codes[:15]) + ("…" if len(codes) > 15 else "")
+        live = set()
+        for it in items:
+            live.update(_live_platforms(it))
+        live = [key for key, _label in db.PLATFORMS if key in live]
+        popup = _project_added_popup(ptype) and bool(live)
         rows.append({
             "category": db.NOTIF_PROJECT_IN, "target_role": db.ROLE_USER,
             "title": title, "body": body, "ptype": ptype,
             "code": codes[0] if len(codes) == 1 else "",
-            "popup": ptype != "stock",      # 库存只进消息中心，不弹横幅
+            # 库存只进消息中心；其余类型弹横幅，且只弹给状态不是 "/" 的平台
+            "popup": popup,
+            "target_platform": ",".join(live) if popup else "",
             "created_by": created_by,
         })
     return db.add_notifications_bulk(rows)
@@ -755,13 +800,15 @@ def api_create_project(_q, body, ctx=None):
         pid = db.upsert_project(body)
     except Exception as exc:  # noqa: BLE001
         return fail(str(exc))
-    # 新增项目 → 通知全体普通账户（真实/加急/返修弹横幅，库存只进消息中心）
+    # 新增项目 → 通知普通账户（真实/加急/返修/C端弹横幅，库存只进消息中心；
+    # 状态为 "/" 的平台不通知，见 _notify_project_added）
     row = db.get_project(pid)
     ask = None
     if row:
         _safe_notify(_notify_project_added, row["ptype"], row["code"],
                      row.get("name") or "",
-                     created_by=int(((ctx or {}).get("user") or {}).get("id") or 0))
+                     created_by=int(((ctx or {}).get("user") or {}).get("id") or 0),
+                     row=row)
         # 手工新增时就把所有平台填成 ✅ 的：落一张「待提交审核」单，由前端弹窗问要不要提交
         ask = _notify_status_change({}, row, (ctx or {}).get("user") or {})
     return ok({"id": pid}, ask_submit=ask)
@@ -1667,6 +1714,9 @@ def sync_create_projects(body: dict) -> dict:
     ★ 必须自己判重：db.upsert_project() 在「不带 seq 且该组已存在」时会新增一行
       （seq+1），直接循环调用会让同一编号在库里翻倍。
       这里按 (ptype, code) 先批量查一遍，已存在的标 duplicate 且不入库、不改价。
+    ★ 2026-12-03：插件同步进来的项目**也算「新增项目」**，跑完同样进入库通知 ——
+      复用 _notify_import_created（按类型汇总成一条），受众口径与页面新增、Excel
+      导入完全一致：库存只进消息中心；平台状态为 "/" 的不通知该平台。
     """
     items = body.get("items")
     if not isinstance(items, list) or not items:
@@ -1689,6 +1739,7 @@ def sync_create_projects(body: dict) -> dict:
 
     results = []
     created = duplicate = invalid = 0
+    created_items = []          # 本次真正入库的（供入库通知，字段口径同 db.upsert_projects_bulk）
     for idx, it in enumerate(items):
         if not isinstance(it, dict):
             results.append({"index": idx, "status": "invalid", "error": "数据格式错误"})
@@ -1740,6 +1791,14 @@ def sync_create_projects(body: dict) -> dict:
         existing[(ptype, code)] = {"id": pid, "code": code}
         results.append({"index": idx, "status": "created", "id": int(pid)})
         created += 1
+        created_items.append({
+            "ptype": ptype, "code": code, "name": payload["name"],
+            "cell": payload["cell"], "mol": payload["mol"],
+            "path": payload["path"], "animal": payload["animal"],
+        })
+
+    # 入库通知：与页面新增 / Excel 导入同一套规则（库存只进消息中心，"/" 平台不通知）
+    _safe_notify(_notify_import_created, created_items, 0)
 
     return {"ok": True, "results": results,
             "created": created, "duplicate": duplicate, "invalid": invalid}
