@@ -562,19 +562,22 @@ function fzCloseSearch() {
 }
 
 /* ------------------------------------------------ 单格：存取记录 */
-async function fzOpenSlot(boxId, slotNo, editEv = null) {
-  let box, events;
+async function fzFetchSlot(boxId, slotNo) {
   try {
     const [rd, re] = await Promise.all([
       api(`/api/freeze/boxes/${boxId}`),
       api(`/api/freeze/events?box=${boxId}&slot=${slotNo}`),
     ]);
-    box = rd.data.box;
-    events = re.data.events || [];
+    return { box: rd.data.box, events: re.data.events || [] };
   } catch (e) {
     toast(e.message, "error");
-    return;
+    return null;
   }
+}
+
+/* 纯渲染：算出弹窗的标题 / 主体 / 页脚。
+   「打开弹窗」和「就地刷新」共用同一份模板，两处结构才不会走样。 */
+function fzSlotHtml(box, slotNo, events, editEv) {
   const cur = (box.slots || []).find((s) => s.slot_no === slotNo) || { status: "", cell_name: "" };
   const on = cur.status === "stored";
   const canWrite = fzCanEdit();
@@ -650,25 +653,81 @@ async function fzOpenSlot(boxId, slotNo, editEv = null) {
          <button class="btn btn-primary" id="fzEvSave">记一笔</button>`)
     : `<button class="btn btn-ghost" data-close>关闭</button>`;
 
-  openModal({
-    title: `${box.name} · 第 ${slotNo} 格`,
-    wide: true,
-    body,
-    footer,
-    onMount: () => {
-      const save = $("#fzEvSave");
-      if (save) save.addEventListener("click", () => fzSubmitEvent(boxId, slotNo, editEv));
-      const cancel = $("#fzEvCancel");
-      if (cancel) cancel.addEventListener("click", () => fzOpenSlot(boxId, slotNo));
-      $$("[data-editev]", document).forEach((el) => el.addEventListener("click", () => {
-        const target = events.find((x) => x.id === Number(el.dataset.editev));
-        if (target) fzOpenSlot(boxId, slotNo, target);
-      }));
-      $$("[data-delev]", document).forEach((el) => el.addEventListener("click", () => {
-        fzDeleteEvent(Number(el.dataset.delev), boxId, slotNo);
-      }));
-    },
+  return { title: `${box.name} · 第 ${slotNo} 格`, body, footer };
+}
+
+/* 绑定弹窗内的交互。打开与就地刷新都要绑一次 —— 刷新会换掉 body / footer 的节点。 */
+function fzBindSlot(boxId, slotNo, events, editEv) {
+  const root = $("#modalRoot");
+  const modal = root.querySelector(".modal");
+  if (modal) {
+    modal.dataset.fzbox = String(boxId);
+    modal.dataset.fzslot = String(slotNo);
+  }
+  const save = root.querySelector("#fzEvSave");
+  if (save) save.addEventListener("click", () => fzSubmitEvent(boxId, slotNo, editEv));
+  const cancel = root.querySelector("#fzEvCancel");
+  if (cancel) cancel.addEventListener("click", () => fzRefreshSlot(boxId, slotNo));
+  root.querySelectorAll("[data-editev]").forEach((el) => el.addEventListener("click", () => {
+    const target = events.find((x) => x.id === Number(el.dataset.editev));
+    if (target) fzRefreshSlot(boxId, slotNo, target);
+  }));
+  root.querySelectorAll("[data-delev]").forEach((el) => el.addEventListener("click", () => {
+    fzDeleteEvent(Number(el.dataset.delev), boxId, slotNo);
+  }));
+  // 就地刷新会换掉页脚节点，openModal 当初给旧节点绑的「关闭」监听也跟着没了，这里补上。
+  // 用 dataset 做幂等标记，免得首次打开时和 openModal 重复绑一次。
+  root.querySelectorAll("[data-close]").forEach((el) => {
+    if (el.dataset.fzBoundClose) return;
+    el.dataset.fzBoundClose = "1";
+    el.addEventListener("click", closeModal);
   });
+}
+
+async function fzOpenSlot(boxId, slotNo, editEv = null) {
+  const data = await fzFetchSlot(boxId, slotNo);
+  if (!data) return;
+  const v = fzSlotHtml(data.box, slotNo, data.events, editEv);
+  openModal({
+    title: v.title,
+    wide: true,
+    body: v.body,
+    footer: v.footer,
+    onMount: () => fzBindSlot(boxId, slotNo, data.events, editEv),
+  });
+}
+
+/* 保存 / 删除之后**就地**换掉弹窗内容。
+   ★ 别再用 fzOpenSlot 重开一遍：openModal 是整块替换 #modalRoot，
+     新建的 .modal 会重播一次 0.42s 入场动画，
+     用户看到的就是「点完记一笔，弹窗又弹了一次」。 */
+async function fzRefreshSlot(boxId, slotNo, editEv = null) {
+  const data = await fzFetchSlot(boxId, slotNo);
+  if (!data) return;
+  const root = $("#modalRoot");
+  const modal = root.querySelector(".modal");
+  const same = modal
+    && Number(modal.dataset.fzbox) === Number(boxId)
+    && Number(modal.dataset.fzslot) === Number(slotNo);
+  const v = fzSlotHtml(data.box, slotNo, data.events, editEv);
+  if (!same) {
+    // 弹窗已被关掉、或当前开的是别的格子 → 退回正常打开
+    openModal({
+      title: v.title,
+      wide: true,
+      body: v.body,
+      footer: v.footer,
+      onMount: () => fzBindSlot(boxId, slotNo, data.events, editEv),
+    });
+    return;
+  }
+  const h3 = modal.querySelector(".modal-head h3");
+  if (h3) h3.textContent = v.title;
+  const bodyEl = modal.querySelector(".modal-body");
+  if (bodyEl) bodyEl.innerHTML = v.body;
+  const footEl = modal.querySelector(".modal-foot");
+  if (footEl) footEl.innerHTML = v.footer;
+  fzBindSlot(boxId, slotNo, data.events, editEv);
 }
 
 function fzEventsHtml(events, canWrite) {
@@ -733,9 +792,11 @@ async function fzSubmitEvent(boxId, slotNo, editEv = null) {
     if (btn) btn.disabled = false;
     return;
   }
+  // 记完这一笔就把弹窗收起来，直接回网格看整体（和批量操作保存后的行为一致）。
+  // 想看这一格的记录，再点一下格子就行。
+  closeModal();
   toast(editEv ? "已保存修改" : "已记录");
   await fzLoad();
-  fzOpenSlot(boxId, slotNo);      // 回到查看态，最新流水排最上
 }
 
 function fzDeleteEvent(eid, boxId, slotNo) {
@@ -744,7 +805,7 @@ function fzDeleteEvent(eid, boxId, slotNo) {
     .then(async () => {
       toast("已删除");
       await fzLoad();
-      fzOpenSlot(boxId, slotNo);
+      fzRefreshSlot(boxId, slotNo);
     })
     .catch((e) => toast(e.message, "error"));
 }
