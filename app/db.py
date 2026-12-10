@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -275,6 +276,7 @@ CREATE TABLE IF NOT EXISTS freeze_boxes(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL DEFAULT '',      -- 盒子名（盒子 1 / 盒子 2 …）
   tank TEXT DEFAULT '',               -- 液氮罐（可选，后续细化）
+  color TEXT DEFAULT '',              -- 盒子专属色 key（blue/green/cyan/purple/amber/rose/indigo）
   n_rows INTEGER NOT NULL DEFAULT 9,  -- ⚠️ 列名不能叫 rows（窗口函数关键字）
   n_cols INTEGER NOT NULL DEFAULT 9,
   sort INTEGER NOT NULL DEFAULT 0,    -- 排列顺序
@@ -297,13 +299,13 @@ CREATE TABLE IF NOT EXISTS freeze_slots(
 );
 CREATE INDEX IF NOT EXISTS ix_freeze_slots_box ON freeze_slots(box_id, slot_no);
 
--- 存取流水：每次冻存 / 取用 / 复苏 / 废弃都追加一条；可编辑/删除（2026-12-10 调整），
+-- 存取流水：每次冻存 / 复苏追加一条；可编辑/删除（2026-12-10 调整），
 -- 但任何改动之后都要按「该格最新一条」重算格位状态（见 _recalc_slot）。
 CREATE TABLE IF NOT EXISTS freeze_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   box_id INTEGER NOT NULL,
   slot_no INTEGER NOT NULL,
-  action TEXT NOT NULL,               -- freeze 冻存 / thaw 复苏 / take 取用 / discard 废弃
+  action TEXT NOT NULL,               -- freeze 冻存 / thaw 复苏（take、discard 已停用，仅历史数据可能出现）
   cell_name TEXT DEFAULT '',
   passage TEXT DEFAULT '',            -- 代次
   source TEXT DEFAULT '',             -- 来源 human/rat/mouse/rabbit（人源/大鼠源/小鼠源/兔源）
@@ -444,6 +446,25 @@ def _migrate(conn) -> None:
     ecols = {r["name"] for r in conn.execute("PRAGMA table_info(freeze_events)")}
     if ecols and "source" not in ecols:
         conn.execute("ALTER TABLE freeze_events ADD COLUMN source TEXT DEFAULT ''")
+
+    # ⑩ 补 freeze_boxes.color（2026-12-10 晚：每个盒子一个专属色，便于一眼区分）。
+    #   老盒子回填一次随机色 —— 只在「空色」时填，不覆盖用户已经有的取值。
+    bcols = {r["name"] for r in conn.execute("PRAGMA table_info(freeze_boxes)")}
+    if bcols and "color" not in bcols:
+        conn.execute("ALTER TABLE freeze_boxes ADD COLUMN color TEXT DEFAULT ''")
+        bcols.add("color")
+    if "color" in bcols:
+        # 逐个挑「还没被别的盒子占用」的颜色，7 个以内必然互不相同；
+        # 全占满之后才允许重复。纯 random 很容易两个相邻盒子撞成同一个色。
+        used = {r["color"] for r in conn.execute(
+            "SELECT color FROM freeze_boxes WHERE COALESCE(color,'')<>''")}
+        stale = [r["id"] for r in conn.execute(
+            "SELECT id FROM freeze_boxes WHERE COALESCE(color,'')='' ORDER BY sort, id")]
+        for bid in stale:
+            free = [c for c in FREEZE_BOX_COLORS if c not in used] or FREEZE_BOX_COLORS
+            pick = random.choice(free)
+            used.add(pick)
+            conn.execute("UPDATE freeze_boxes SET color=? WHERE id=?", (pick, bid))
     if "created_at" in pcols:
         conn.execute(
             "UPDATE projects SET created_at = "
@@ -2358,20 +2379,28 @@ def has_auditor() -> bool:
 # 模型约定：
 #   · 一个盒子 = n_rows × n_cols 个格位，建盒时一次性铺满，slot_no 从 1 起
 #   · 格位只有「有管在库(stored)」和「空闲('')」两种物理状态；
-#     复苏 / 取用 / 废弃后格子立刻回空闲 —— 物理上这管确实离开了盒子
+#     复苏后格子立刻回空闲 —— 物理上这管确实离开了盒子
 #   · 流水是「存取记录」的唯一事实来源；**可以编辑和删除**（2026-12-10 用户要求），
 #     所以任何增 / 改 / 删之后都必须调 _recalc_slot 重算格位状态，
 #     否则会出现「流水里写着在库、格子上却是空的」这种对不上的情况
+#   · 动作只保留「冻存 / 复苏」（2026-12-10 晚删除 take 取用 / discard 废弃：
+#     实操里它们和复苏没有区分度，多两个选项只会让记账变慢）
 FREEZE_ACTIONS = [
     ("freeze", "冻存"),
     ("thaw", "复苏"),
-    ("take", "取用"),
-    ("discard", "废弃"),
 ]
+# 盒子专属色（2026-12-10 晚）。取值全部来自项目既有的语义色，所以明暗两套主题下
+# 自动有对应变深/变亮版本，不会跳出一个跟界面不搭的野色。
+# ⚠️ 这份列表同时被 _migrate 用来给老盒子回填随机色，别改成 dict 结构。
+FREEZE_BOX_COLORS = ["blue", "green", "cyan", "purple", "amber", "rose", "indigo"]
+# ⚠️ 标签表必须**多于**动作表：早期版本可能已经写进 take / discard 的流水，
+# 删掉标签会让那些老记录在界面上只剩裸 key（take），没法读也不方便改正。
 FREEZE_ACTION_LABEL = dict(FREEZE_ACTIONS)
+FREEZE_ACTION_LABEL.update({"take": "取用（已停用）", "discard": "废弃（已停用）"})
 FREEZE_STATUS_LABEL = {"stored": "在库", "": "空闲"}
-# 动作 → 处理完之后该格的状态
-_FREEZE_AFTER = {"freeze": "stored", "thaw": "", "take": "", "discard": ""}
+# 动作 → 处理完之后该格的状态。同时也是「合法动作」白名单：
+# 不在表里的（含旧的 take / discard）一律拒绝新建 / 改名成该动作。
+_FREEZE_AFTER = {"freeze": "stored", "thaw": ""}
 # 细胞来源（2026-12-10 取代「管数」：一格一次就是 1 管，管数没有意义）
 FREEZE_SOURCES = [
     ("human", "人源"),
@@ -2392,6 +2421,7 @@ def _freeze_box_public(row) -> dict:
         "id": d["id"],
         "name": d.get("name") or "",
         "tank": d.get("tank") or "",
+        "color": d.get("color") or "blue",
         "n_rows": int(d.get("n_rows") or 9),
         "n_cols": int(d.get("n_cols") or 9),
         "sort": int(d.get("sort") or 0),
@@ -2477,10 +2507,16 @@ def create_freeze_box(name: str = "", n_rows: int = 9, n_cols: int = 9,
             name = f"盒子 {int(n) + 1}"
         nxt = conn.execute(
             "SELECT COALESCE(MAX(sort), 0) + 1 FROM freeze_boxes").fetchone()[0]
+        # 专属色：优先挑还没被别的盒子占用的颜色（7 个以内必然不撞），
+        # 都被占满了才退化成从全色盘随机。建好之后固定不变，刷新也不会换色。
+        used = {r["color"] for r in conn.execute(
+            "SELECT color FROM freeze_boxes WHERE COALESCE(color,'')<>''")}
+        free = [c for c in FREEZE_BOX_COLORS if c not in used] or FREEZE_BOX_COLORS
+        color = random.choice(free)
         cur = conn.execute(
-            "INSERT INTO freeze_boxes(name, tank, n_rows, n_cols, sort, note, "
-            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
-            (name.strip(), (tank or "").strip(), nr, nc, int(nxt or 1),
+            "INSERT INTO freeze_boxes(name, tank, color, n_rows, n_cols, sort, note, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (name.strip(), (tank or "").strip(), color, nr, nc, int(nxt or 1),
              (note or "").strip(), now, now))
         bid = cur.lastrowid
         conn.executemany(
@@ -2607,7 +2643,7 @@ def add_freeze_events_batch(payload: dict, user=None) -> dict:
 
     ★ 不静默覆盖：
       · 批量冻存 → 目标格**已经有管**的直接跳过，记进 skipped；
-      · 批量复苏 / 取用 / 废弃 → 目标格**本来就是空的**同样跳过。
+      · 批量复苏 → 目标格**本来就是空的**同样跳过。
       调用方拿 skipped 去提示用户，比一句「成功」诚实。
     ★ 全部格位先校验范围，再开始写 —— 有一个越界就整单拒绝，不写一半。
     """
@@ -2695,6 +2731,7 @@ def _recalc_slot(conn, box_id: int, slot_no: int) -> None:
     ★ 这是流水可编辑/删除之后的**唯一状态来源**：新增、编辑、删除都要走它。
       判断口径跟 add_freeze_event 当初写状态时完全一致：
         最新一条是 freeze → stored + 记下细胞名；其余动作 → 空闲 + 清空细胞名。
+        历史流水里可能还有已停用的 take / discard，_FREEZE_AFTER 里查不到 → 同样算空闲。
       一条都不剩（全删光）→ 空闲。
     """
     last = conn.execute(

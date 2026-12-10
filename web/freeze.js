@@ -5,9 +5,10 @@
    · 一个盒子 = n_rows × n_cols 个格位（默认 9×9 ＝ 81 格），编号 1..N
    · 叠层卡片：顶部点一个盒子，它就抽到最上面完整展开，其余叠在下面只露标题条
    · 格位多选：在网格里**拖出一个矩形**框选，或 Ctrl/⌘ 点击逐个增减、
-     Shift 点击从锚点矩形扩展；选完一次填信息，批量冻存 / 批量复苏
+     Shift 点击从锚点矩形扩展；选完一次填信息，批量冻存 / 批量复苏。
+     **单击格子只是查看该格记录**，不会冒出批量操作条（2026-12-10 调整）
    · 搜索：按细胞名列出**所有在库格位**（跨盒子），点结果直接跳到那一格
-   · 格位只有「有管在库」和「空闲」两态；复苏 / 取用 / 废弃之后立刻回空闲。
+   · 格位只有「有管在库」和「空闲」两态；复苏之后立刻回空闲。
      存取记录可编辑 / 删除，后端每次都会按该格最新一条重算格位状态
    ========================================================================= */
 "use strict";
@@ -27,6 +28,7 @@ const FZ = {
   searchSeq: 0,
 };
 
+// 历史流水里可能残留 take / discard（动作已停用），标签颜色保留，免得老记录没有样式
 const FZ_TAG_CLASS = { freeze: "freeze", thaw: "thaw", take: "take", discard: "discard" };
 
 function fzToday() {
@@ -148,7 +150,8 @@ function fzRender() {
       <span class="fz-tabs-label">选中显示</span>
       ${FZ.boxes.map((b) => `
         <button class="fz-tab${b.id === active.id ? " active" : ""}" data-tab="${b.id}"
-          title="${esc(b.name)}">
+          data-fzc="${esc(b.color || "blue")}" title="${esc(b.name)}">
+          <span class="fz-dot" aria-hidden="true"></span>
           <span class="fz-tab-name">${esc(b.name)}</span>
           <span class="fz-tab-n">${b.used}/${b.total}</span>
         </button>`).join("")}
@@ -187,10 +190,10 @@ function fzRender() {
 function fzActiveCardHtml(box) {
   const canWrite = fzCanEdit();
   return `
-    <div class="card fz-box">
+    <div class="card fz-box" data-fzc="${esc(box.color || "blue")}">
       <div class="card-head">
         <div class="fz-box-title">
-          <h3>${esc(box.name)}</h3>
+          <h3><span class="fz-box-dot" aria-hidden="true"></span>${esc(box.name)}</h3>
           <span class="fz-box-meta">已占用 <b>${box.used}</b> · 空闲 <b>${box.free}</b>${
             box.tank ? ` · ${esc(box.tank)}` : ""}</span>
         </div>
@@ -211,7 +214,7 @@ function fzActiveCardHtml(box) {
       ${canWrite ? `
       <div class="fz-selbar" id="fzSelBar" hidden>
         <span class="fz-selbar-n">已选 <b id="fzSelCount">0</b> 格</span>
-        <span class="fz-selbar-hint">在格子上拖动可框选，Ctrl / ⌘ 点击增减，Shift 点击成片选</span>
+        <span class="fz-selbar-hint">拖动框选，或 Ctrl / ⌘ 点击逐个增减（单击格子只是查看记录）</span>
         <div class="fz-selbar-acts">
           <button class="btn btn-green btn-sm" id="fzSelFreeze">批量冻存</button>
           <button class="btn btn-primary btn-sm" id="fzSelThaw">批量复苏</button>
@@ -224,7 +227,8 @@ function fzActiveCardHtml(box) {
 /* 叠在下面的薄条：只露标题，点一下换上来 */
 function fzMiniHtml(box, i) {
   return `
-    <button class="fz-mini" data-open="${box.id}" style="z-index:${12 - i}">
+    <button class="fz-mini" data-open="${box.id}" data-fzc="${esc(box.color || "blue")}"
+      style="z-index:${12 - i}">
       <span class="fz-mini-name">${esc(box.name)}</span>
       <span class="fz-mini-meta">已占用 <b>${box.used}</b> · 空闲 <b>${box.free}</b></span>
       <span class="fz-mini-hint">点开</span>
@@ -287,9 +291,9 @@ function fzBindGrid(box) {
     }
     FZ.anchor = slot;
     FZ.drag = { start: slot, moved: false, cols: box.n_cols };
-    // 起点先标上，拖动过程中会整块替换
-    FZ.sel = new Set([slot]);
-    fzPaintSel();
+    // ⚠️ 这里**不要**立刻把起点设成选中：否则单击一下就冒出批量操作条，
+    //    等于「点一下看个记录」都要被批量菜单挡一道。
+    //    选中只在「拖动离开起点」或「Ctrl / ⌘ 点击」时才出现。
   });
 
   grid.addEventListener("mouseover", (e) => {
@@ -308,12 +312,12 @@ function fzEndDrag() {
   if (!d) return;
   FZ.drag = null;
   if (d.moved) return;                  // 框选结束，保留选中
-  // 没挪动 = 单击：
-  //   已有选中 → 切换这一格的选中（多选模式）
-  //   没有选中 → 打开这一格的存取记录
-  if (FZ.sel.size > 1 || (FZ.sel.size === 1 && !FZ.sel.has(d.start))) {
-    fzToggleSlot(d.start);
-    return;
+  // 没挪动 = 单击（且没按 Ctrl / Shift 修饰键）：
+  //   单击的唯一语义就是「看这一格」——清掉之前的选择退出批量模式，打开存取记录。
+  //   ⚠️ 别再把单击做成「切换选中」：那样想查看记录得先退出多选，很别扭。
+  if (FZ.sel.size) {
+    FZ.sel = new Set();
+    fzPaintSel();
   }
   const box = FZ.boxes.find((b) => b.id === FZ.active);
   fzOpenSlot(box ? box.id : FZ.active, d.start);
@@ -577,8 +581,15 @@ async function fzOpenSlot(boxId, slotNo, editEv = null) {
   const editing = !!editEv;
   const ev = editEv || {};
 
-  const actionOpts = FZ.actions.map((a) => {
-    const dflt = editing ? a.key === ev.action : (on ? a.key === "thaw" : a.key === "freeze");
+  // 历史记录里可能还有已停用的「取用 / 废弃」（2026-12-10 晚删除这两个动作）。
+  // 编辑这类老记录时下拉必须临时保留它并提示改选，否则选不出原值、保存也会被后端拒。
+  const legacyAct = editing && !FZ.actions.some((a) => a.key === ev.action);
+  const actionOpts = (legacyAct
+    ? `<option value="${esc(ev.action)}" selected>${esc(ev.action_label || ev.action)}（请改选）</option>`
+    : "") + FZ.actions.map((a) => {
+    const dflt = editing
+      ? (!legacyAct && a.key === ev.action)
+      : (on ? a.key === "thaw" : a.key === "freeze");
     return `<option value="${esc(a.key)}"${dflt ? " selected" : ""}>${esc(a.label)}</option>`;
   }).join("");
   const sourceOpts = ['<option value="">（不填）</option>'].concat(
@@ -700,6 +711,10 @@ async function fzSubmitEvent(boxId, slotNo, editEv = null) {
     person: $("#fzEvPerson").value.trim(),
     note: $("#fzEvNote").value.trim(),
   };
+  if (!FZ.actions.some((a) => a.key === action)) {
+    toast("「取用 / 废弃」已停用，请改选冻存或复苏", "error");
+    return;
+  }
   if (action === "freeze" && !payload.cell_name) {
     toast("冻存要填细胞名称", "error");
     $("#fzEvCell").focus();

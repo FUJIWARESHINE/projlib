@@ -2782,6 +2782,57 @@ html[data-theme="dark"] .fz-selbar-n b { color: var(--primary); }
   word-break: break-all;
 }
 
+/* 默认色（没有 data-fzc 时兜底）。
+   ⚠️ 这条必须写在 [data-fzc="…"] 之前：属性选择器和类选择器特异性相同（0,1,0），
+      同分时**后写的赢**。写在后面会把所有盒子的专属色全压成 primary。 */
+.fz-box, .fz-tab, .fz-mini { --fzc: var(--primary); --fzc-bg: var(--primary-light); }
+
+/* ------------------------------------------------ 盒子专属色
+   每个盒子在建盒时随机分到一个色，存进库里固定下来（刷新页面不会变颜色）。
+   七种全部取自项目既有的语义色，明暗主题各有对应变体，
+   所以不会冒出一个跟整体界面不搭的野色。
+   用法：容器上写 data-fzc="blue"，内部一律用 var(--fzc) / var(--fzc-bg)。 */
+[data-fzc="blue"]   { --fzc: #0a7cff; --fzc-bg: rgba(10, 124, 255, .12); }
+[data-fzc="green"]  { --fzc: #0b8a56; --fzc-bg: rgba(18, 160, 92, .14); }
+[data-fzc="cyan"]   { --fzc: #0a7bb0; --fzc-bg: rgba(20, 160, 220, .14); }
+[data-fzc="purple"] { --fzc: #7a45ce; --fzc-bg: rgba(150, 90, 230, .14); }
+[data-fzc="amber"]  { --fzc: #c4660a; --fzc-bg: rgba(240, 138, 20, .16); }
+[data-fzc="rose"]   { --fzc: #c2185b; --fzc-bg: rgba(219, 39, 119, .14); }
+[data-fzc="indigo"] { --fzc: #6c5cff; --fzc-bg: rgba(108, 92, 255, .14); }
+html[data-theme="dark"] [data-fzc="blue"]   { --fzc: #6ba9ff; --fzc-bg: rgba(107, 169, 255, .18); }
+html[data-theme="dark"] [data-fzc="green"]  { --fzc: #4ade9b; --fzc-bg: rgba(62, 213, 152, .16); }
+html[data-theme="dark"] [data-fzc="cyan"]   { --fzc: #5fc8f5; --fzc-bg: rgba(80, 190, 240, .16); }
+html[data-theme="dark"] [data-fzc="purple"] { --fzc: #c79bff; --fzc-bg: rgba(170, 120, 255, .18); }
+html[data-theme="dark"] [data-fzc="amber"]  { --fzc: #ffb05c; --fzc-bg: rgba(255, 160, 60, .16); }
+html[data-theme="dark"] [data-fzc="rose"]   { --fzc: #ff8ab5; --fzc-bg: rgba(255, 105, 160, .18); }
+html[data-theme="dark"] [data-fzc="indigo"] { --fzc: #a99bff; --fzc-bg: rgba(140, 125, 255, .18); }
+
+/* 展开的卡片：顶部一道从左往右渐隐的色条 + 标题前的同色圆点。
+   ⚠️ 色条必须挂在 .card-head 上（而不是 .fz-box::before）：
+      .card-head 是子元素、自带玻璃底，会把挂在父级伪元素上的色条整个盖住。 */
+.fz-box .card-head { position: relative; }
+.fz-box .card-head::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 3px;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: linear-gradient(90deg, var(--fzc) 0%, var(--fzc) 52%, transparent 96%);
+  pointer-events: none;
+}
+.fz-box-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--fzc);
+  box-shadow: 0 0 0 3px var(--fzc-bg);
+  vertical-align: 1px;
+}
+
 .fz-box-title { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .fz-box-meta { font-size: 12px; color: var(--text3); }
 .fz-box-meta b { color: var(--text2); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -2809,7 +2860,7 @@ html[data-theme="dark"] .fz-selbar-n b { color: var(--primary); }
   background: var(--input-bg);
   color: var(--text3);
   font-family: inherit;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1;
   text-align: left;
   cursor: pointer;
@@ -2828,7 +2879,18 @@ html[data-theme="dark"] .fz-selbar-n b { color: var(--primary); }
   border-color: var(--primary);
   box-shadow: 0 0 0 3px rgba(10, 124, 255, .18);
 }
-.fz-no { display: block; font-variant-numeric: tabular-nums; }
+/* 编号：钉在左上角。格子里的两个元素都是绝对定位，
+   所以 .fz-cell 上的 padding 只是兜底，真正定位靠 left/top。 */
+.fz-no {
+  position: absolute;
+  left: 5px;
+  top: 4px;
+  display: block;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
 /* 细胞名 = 流光荧光标签：
    · 底子是绿色 + 一层半透明白做「明暗流动」（白叠绿 = 亮绿，明暗主题自动跟随）
    · 再叠一条斜切高光扫过（与登录后的流光横幅 / 主按钮同一套语汇）
@@ -2836,12 +2898,12 @@ html[data-theme="dark"] .fz-selbar-n b { color: var(--primary); }
 .fz-cell-name {
   position: absolute;
   left: 50%;
-  bottom: 3px;
-  transform: translateX(-50%);
+  top: 50%;
+  transform: translate(-50%, -50%);
   width: max-content;
-  max-width: calc(100% - 6px);
+  max-width: calc(100% - 8px);
   display: block;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 999px;
   background-color: var(--green);
   background-image: linear-gradient(115deg,
@@ -2852,7 +2914,7 @@ html[data-theme="dark"] .fz-selbar-n b { color: var(--primary); }
   color: var(--panel-solid);
   /* 高光扫过时白字会被吃掉，补一层淡描边保证任何时刻都读得出来 */
   text-shadow: 0 0 3px rgba(0, 0, 0, .34);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.4;
   text-align: center;
@@ -2958,14 +3020,22 @@ html[data-theme="dark"] .fz-cell.is-sel { background: rgba(10, 124, 255, .18); }
   transition: transform .16s var(--ease), border-color .16s var(--ease),
               background .16s var(--ease), color .16s var(--ease);
 }
-.fz-tab:hover { transform: translateY(-1px); border-color: rgba(10, 124, 255, .38); }
+/* 每个 tab 前面一个盒子色的小圆点：不选中也能一眼认出是哪一盒 */
+.fz-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fzc);
+  box-shadow: 0 0 0 3px var(--fzc-bg);
+}
+.fz-tab:hover { transform: translateY(-1px); border-color: var(--fzc); }
 .fz-tab.active {
-  background: var(--primary-light);
-  border-color: var(--primary);
-  color: var(--primary-dark);
+  background: var(--fzc-bg);
+  border-color: var(--fzc);
+  color: var(--fzc);
   font-weight: 500;
 }
-html[data-theme="dark"] .fz-tab.active { color: var(--primary); }
 .fz-tab-n { font-size: 11.5px; color: var(--text3); font-variant-numeric: tabular-nums; }
 .fz-tab.active .fz-tab-n { color: inherit; opacity: .75; }
 
@@ -2990,7 +3060,8 @@ html[data-theme="dark"] .fz-tab.active { color: var(--primary); }
   background: var(--card);
   backdrop-filter: blur(var(--blur)) saturate(160%);
   -webkit-backdrop-filter: blur(var(--blur)) saturate(160%);
-  box-shadow: 0 -8px 18px -14px rgba(16, 24, 40, .5);
+  box-shadow: inset 3px 0 0 var(--fzc),
+              0 -8px 18px -14px rgba(16, 24, 40, .5);
   font-family: inherit;
   text-align: left;
   cursor: pointer;
@@ -3005,7 +3076,9 @@ html[data-theme="dark"] .fz-tab.active { color: var(--primary); }
 html[data-theme="dark"] .fz-mini {
   border-color: rgba(255, 255, 255, .09);
   border-top-color: rgba(255, 255, 255, .04);
-  box-shadow: 0 -8px 18px -14px rgba(0, 0, 0, .8);
+  /* ⚠️ 这条会覆盖上面 .fz-mini 的整体 box-shadow，左侧色条必须一起写回来 */
+  box-shadow: inset 3px 0 0 var(--fzc),
+              0 -8px 18px -14px rgba(0, 0, 0, .8);
 }
 
 /* ------------------------------------------------ 单格弹窗 */
