@@ -268,6 +268,54 @@ CREATE TABLE IF NOT EXISTS project_audits(
   UNIQUE(ptype, code)
 );
 CREATE INDEX IF NOT EXISTS ix_audits_status ON project_audits(status, id);
+
+-- ================= 细胞冻存 =================
+-- 一个冻存盒 = 一张卡片 = 一组 n_rows × n_cols 的格位（默认 9×9 = 81 格）。
+CREATE TABLE IF NOT EXISTS freeze_boxes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL DEFAULT '',      -- 盒子名（盒子 1 / 盒子 2 …）
+  tank TEXT DEFAULT '',               -- 液氮罐（可选，后续细化）
+  n_rows INTEGER NOT NULL DEFAULT 9,  -- ⚠️ 列名不能叫 rows（窗口函数关键字）
+  n_cols INTEGER NOT NULL DEFAULT 9,
+  sort INTEGER NOT NULL DEFAULT 0,    -- 排列顺序
+  note TEXT DEFAULT '',
+  created_at TEXT,
+  updated_at TEXT
+);
+
+-- 格位：建盒时一次性铺满 n_rows*n_cols 行，slot_no 从 1 开始。
+-- ★ 一格一行 + UNIQUE(box_id, slot_no) —— 网格渲染是一次纯 SELECT，
+--   「已占用 / 空闲」统计也只是一次 GROUP BY，不用 left join 补齐。
+CREATE TABLE IF NOT EXISTS freeze_slots(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  box_id INTEGER NOT NULL,
+  slot_no INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT '',    -- ''=空闲 / stored=有管在库（取出后即回空闲，历史看流水）
+  cell_name TEXT DEFAULT '',          -- 当前存放的细胞系（冗余，网格上直接显示）
+  updated_at TEXT,
+  UNIQUE(box_id, slot_no)
+);
+CREATE INDEX IF NOT EXISTS ix_freeze_slots_box ON freeze_slots(box_id, slot_no);
+
+-- 存取流水：每次冻存 / 取用 / 复苏 / 废弃都追加一条；可编辑/删除（2026-12-10 调整），
+-- 但任何改动之后都要按「该格最新一条」重算格位状态（见 _recalc_slot）。
+CREATE TABLE IF NOT EXISTS freeze_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  box_id INTEGER NOT NULL,
+  slot_no INTEGER NOT NULL,
+  action TEXT NOT NULL,               -- freeze 冻存 / thaw 复苏 / take 取用 / discard 废弃
+  cell_name TEXT DEFAULT '',
+  passage TEXT DEFAULT '',            -- 代次
+  source TEXT DEFAULT '',             -- 来源 human/rat/mouse/rabbit（人源/大鼠源/小鼠源/兔源）
+  tubes INTEGER DEFAULT 1,            -- 旧字段：一格一次就是 1 管，已不再写入/显示，保留兼容老数据
+  ev_date TEXT DEFAULT '',            -- 操作日期 YYYY-MM-DD
+  viability TEXT DEFAULT '',          -- 活率（复苏时填）
+  person TEXT DEFAULT '',             -- 操作人姓名
+  user_id INTEGER DEFAULT 0,
+  note TEXT DEFAULT '',
+  created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_freeze_events_slot ON freeze_events(box_id, slot_no, id);
 """
 
 # ------------------------------------------------------------------ 路径
@@ -391,6 +439,11 @@ def _migrate(conn) -> None:
     #    老库没有该列，ALTER 后默认空串；导入源表也不再覆盖它（见 upsert_projects_bulk）。
     if pcols and "sales" not in pcols:
         conn.execute("ALTER TABLE projects ADD COLUMN sales TEXT DEFAULT ''")
+    # ⑨ 补 freeze_events.source（2026-12-10：管数改成「来源」，一格一次就是 1 管）。
+    #    tubes 列保留不动：老记录还靠它显示，新记录一律按 1 管处理。
+    ecols = {r["name"] for r in conn.execute("PRAGMA table_info(freeze_events)")}
+    if ecols and "source" not in ecols:
+        conn.execute("ALTER TABLE freeze_events ADD COLUMN source TEXT DEFAULT ''")
     if "created_at" in pcols:
         conn.execute(
             "UPDATE projects SET created_at = "
@@ -1481,14 +1534,35 @@ def target_platform_label(target_platform) -> str:
     return "、".join(SIGNUP_LABEL.get(k, k) for k in keys)
 
 
-def _plat_where(alias: str, platform: str) -> str:
-    """受众平台过滤 SQL 片段（作用在 notifications.target_platform 上）。"""
-    return (f"(COALESCE({alias}.target_platform,'')='' "
-            f"OR INSTR(','||{alias}.target_platform||',', ?)>0)")
+def _plat_list(platform) -> list:
+    """'cell,mol' / ['cell','mol'] / '' → 去重后的平台键列表。"""
+    if isinstance(platform, (list, tuple, set)):
+        raw = list(platform)
+    else:
+        raw = str(platform or "").replace("；", ",").replace(";", ",").split(",")
+    out = []
+    for p in raw:
+        p = str(p or "").strip()
+        if p and p not in out:
+            out.append(p)
+    return out
 
 
-def _plat_arg(platform: str) -> str:
-    return f",{platform or ''},"
+def _plat_where(alias: str, platform) -> tuple[str, list]:
+    """受众平台过滤 SQL 片段 + 绑定参数（作用在 notifications.target_platform 上）。
+
+    2026-12-10：一个账号可以有多个平台（'cell,mol'），**命中任意一个**就该收到。
+    platform 为空 → 只能看「不限平台」的通告（保持原口径，管理员就是这么走的）。
+    ⚠️ 返回的是 (sql, args) 二元组 —— 调用处要把 args 拼进 execute 的参数列表，
+      顺序必须和 SQL 里占位符出现的顺序一致。
+    """
+    plats = _plat_list(platform)
+    parts = [f"COALESCE({alias}.target_platform,'')=''"]
+    args = []
+    for p in plats:
+        parts.append(f"INSTR(','||{alias}.target_platform||',', ?)>0")
+        args.append(f",{p},")
+    return "(" + " OR ".join(parts) + ")", args
 
 
 def _notif_public(row: dict, read: bool = False) -> dict:
@@ -1661,9 +1735,9 @@ def list_notifications(user_id: int, roles, limit: int = 200,
     if isinstance(roles, str):
         roles = [roles]
     roles = [r for r in (roles or []) if r] or [ROLE_USER]
-    where = [f"n.target_role IN ({','.join('?' * len(roles))})",
-             _plat_where("n", platform)]
-    args = list(roles) + [_plat_arg(platform)]
+    plat_sql, plat_args = _plat_where("n", platform)
+    where = [f"n.target_role IN ({','.join('?' * len(roles))})", plat_sql]
+    args = list(roles) + plat_args
     if unread_only:
         where.append("r.notification_id IS NULL")
     if popup_only:
@@ -1714,15 +1788,16 @@ def notif_unread_count(user_id: int, roles, platform: str = "",
     roles = [r for r in (roles or []) if r] or [ROLE_USER]
     is_admin = ROLE_ADMIN in roles
     ph = ",".join("?" * len(roles))
+    plat_sql, plat_args = _plat_where("n", platform)
     with tx() as conn:
         n = conn.execute(
             f"SELECT COUNT(*) n FROM notifications n "
             f"LEFT JOIN notification_reads r "
             f"  ON r.notification_id=n.id AND r.user_id=? "
             f"WHERE n.target_role IN ({ph}) "
-            f"  AND {_plat_where('n', platform)} "
+            f"  AND {plat_sql} "
             f"  AND (r.notification_id IS NULL OR {_sticky_audit_cond('n')})",
-            [user_id] + roles + [_plat_arg(platform), NOTIF_AUDIT_REQUEST]).fetchone()["n"]
+            [user_id] + roles + plat_args + [NOTIF_AUDIT_REQUEST]).fetchone()["n"]
         if not (is_admin or can_audit):
             return n
         # 管理员数「待复审」，审核员数「待审核」
@@ -1732,8 +1807,8 @@ def notif_unread_count(user_id: int, roles, platform: str = "",
             f"SELECT COUNT(*) n FROM project_audits a WHERE a.status=? "
             f"AND NOT EXISTS (SELECT 1 FROM notifications n "
             f"  WHERE n.category=? AND n.ptype=a.ptype AND UPPER(n.code)=UPPER(a.code) "
-            f"  AND n.target_role IN ({ph}) AND {_plat_where('n', platform)})",
-            [want_status, want_cat] + roles + [_plat_arg(platform)]).fetchone()["n"]
+            f"  AND n.target_role IN ({ph}) AND {plat_sql})",
+            [want_status, want_cat] + roles + plat_args).fetchone()["n"]
     return int(n) + int(miss)
 
 def notif_pending_popups(user_id: int, roles, limit: int = 20,
@@ -1786,12 +1861,13 @@ def mark_notifications_read(user_id: int, ids=None, roles=None,
         roles = [roles]
     roles = [r for r in (roles or []) if r] or [ROLE_USER]
     now = _now()
+    plat_sql, plat_args = _plat_where("notifications", platform)
     with tx() as conn:
         if ids is None:
             rows = conn.execute(
                 f"SELECT id FROM notifications WHERE target_role IN "
-                f"({','.join('?' * len(roles))}) AND {_plat_where('notifications', platform)}",
-                roles + [_plat_arg(platform)]).fetchall()
+                f"({','.join('?' * len(roles))}) AND {plat_sql}",
+                roles + plat_args).fetchall()
         else:
             if not ids:
                 return 0
@@ -1822,12 +1898,13 @@ def hide_notifications(user_id: int, roles, platform: str = "") -> int:
         roles = [roles]
     roles = [r for r in (roles or []) if r] or [ROLE_USER]
     now = _now()
+    plat_sql, plat_args = _plat_where("notifications", platform)
     with tx() as conn:
         rows = conn.execute(
             f"SELECT id FROM notifications WHERE target_role IN "
-            f"({','.join('?' * len(roles))}) AND {_plat_where('notifications', platform)} "
+            f"({','.join('?' * len(roles))}) AND {plat_sql} "
             f"AND NOT {_sticky_audit_cond('notifications')}",
-            roles + [_plat_arg(platform), NOTIF_AUDIT_REQUEST]).fetchall()
+            roles + plat_args + [NOTIF_AUDIT_REQUEST]).fetchall()
         for r in rows:
             conn.execute(
                 "INSERT INTO notification_reads(notification_id,user_id,read_at,hidden) "
@@ -2275,3 +2352,491 @@ def has_auditor() -> bool:
         return bool(conn.execute(
             "SELECT 1 FROM users WHERE role=? AND can_audit=1 AND active=1 LIMIT 1",
             (ROLE_USER,)).fetchone())
+
+
+# ================================================================ 细胞冻存
+# 模型约定：
+#   · 一个盒子 = n_rows × n_cols 个格位，建盒时一次性铺满，slot_no 从 1 起
+#   · 格位只有「有管在库(stored)」和「空闲('')」两种物理状态；
+#     复苏 / 取用 / 废弃后格子立刻回空闲 —— 物理上这管确实离开了盒子
+#   · 流水是「存取记录」的唯一事实来源；**可以编辑和删除**（2026-12-10 用户要求），
+#     所以任何增 / 改 / 删之后都必须调 _recalc_slot 重算格位状态，
+#     否则会出现「流水里写着在库、格子上却是空的」这种对不上的情况
+FREEZE_ACTIONS = [
+    ("freeze", "冻存"),
+    ("thaw", "复苏"),
+    ("take", "取用"),
+    ("discard", "废弃"),
+]
+FREEZE_ACTION_LABEL = dict(FREEZE_ACTIONS)
+FREEZE_STATUS_LABEL = {"stored": "在库", "": "空闲"}
+# 动作 → 处理完之后该格的状态
+_FREEZE_AFTER = {"freeze": "stored", "thaw": "", "take": "", "discard": ""}
+# 细胞来源（2026-12-10 取代「管数」：一格一次就是 1 管，管数没有意义）
+FREEZE_SOURCES = [
+    ("human", "人源"),
+    ("rat", "大鼠源"),
+    ("mouse", "小鼠源"),
+    ("rabbit", "兔源"),
+]
+FREEZE_SOURCE_LABEL = dict(FREEZE_SOURCES)
+# 盒子的行列上限：防止误填 999×999 把库撑爆（99 格是常规规格，多留一档）
+FREEZE_MAX_SIDE = 30
+
+
+def _freeze_box_public(row) -> dict:
+    d = dict(row)
+    total = int(d.get("total") or 0)
+    used = int(d.get("used") or 0)
+    return {
+        "id": d["id"],
+        "name": d.get("name") or "",
+        "tank": d.get("tank") or "",
+        "n_rows": int(d.get("n_rows") or 9),
+        "n_cols": int(d.get("n_cols") or 9),
+        "sort": int(d.get("sort") or 0),
+        "note": d.get("note") or "",
+        "created_at": d.get("created_at") or "",
+        "updated_at": d.get("updated_at") or "",
+        "total": total,
+        "used": used,
+        "free": max(total - used, 0),
+    }
+
+
+def _freeze_event_public(row) -> dict:
+    d = dict(row)
+    act = d.get("action") or ""
+    src = d.get("source") or ""
+    return {
+        "id": d["id"],
+        "box_id": d["box_id"],
+        "slot_no": d["slot_no"],
+        "action": act,
+        "action_label": FREEZE_ACTION_LABEL.get(act, act),
+        "cell_name": d.get("cell_name") or "",
+        "passage": d.get("passage") or "",
+        "source": src,
+        "source_label": FREEZE_SOURCE_LABEL.get(src, src),
+        "date": d.get("ev_date") or "",
+        "viability": d.get("viability") or "",
+        "person": d.get("person") or "",
+        "note": d.get("note") or "",
+        "created_at": d.get("created_at") or "",
+    }
+
+
+def list_freeze_boxes() -> list:
+    """全部盒子 + 每盒「总数 / 已占用 / 空闲」+ 全部格位。
+
+    格位一并带回来：网格页要把所有盒子一次画满，分盒再请求 N 次反而慢
+    （10 盒 × 81 格也就几百条，JSON 十几 KB）。
+    """
+    sql = (
+        "SELECT b.*, COUNT(s.id) AS total, "
+        "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used "
+        "FROM freeze_boxes b LEFT JOIN freeze_slots s ON s.box_id = b.id "
+        "GROUP BY b.id ORDER BY b.sort, b.id"
+    )
+    with tx() as conn:
+        rows = conn.execute(sql).fetchall()
+        slot_rows = conn.execute(
+            "SELECT box_id, slot_no, status, cell_name FROM freeze_slots "
+            "ORDER BY box_id, slot_no").fetchall()
+    boxes = [_freeze_box_public(r) for r in rows]
+    by_id = {b["id"]: b for b in boxes}
+    for b in boxes:
+        b["slots"] = []
+    for s in slot_rows:
+        b = by_id.get(s["box_id"])
+        if b is not None:
+            b["slots"].append({"slot_no": int(s["slot_no"]),
+                               "status": s["status"] or "",
+                               "cell_name": s["cell_name"] or ""})
+    return boxes
+
+
+def create_freeze_box(name: str = "", n_rows: int = 9, n_cols: int = 9,
+                      tank: str = "", note: str = "") -> dict:
+    """建盒：插一条 freeze_boxes，并按 n_rows×n_cols 铺满格位。
+
+    ★ 铺格和建盒在**同一个事务**里 —— 否则中途失败会留下一个没有格子的空盒子，
+      前端渲染出来就是一片空白，看上去像 bug。
+    """
+    try:
+        nr = int(n_rows or 9)
+        nc = int(n_cols or 9)
+    except (TypeError, ValueError):
+        raise ValueError("格位行列数必须是数字")
+    if not (1 <= nr <= FREEZE_MAX_SIDE and 1 <= nc <= FREEZE_MAX_SIDE):
+        raise ValueError(f"行列数需在 1~{FREEZE_MAX_SIDE} 之间")
+    now = _now()
+    with tx() as conn:
+        if not (name or "").strip():
+            n = conn.execute("SELECT COUNT(*) FROM freeze_boxes").fetchone()[0]
+            name = f"盒子 {int(n) + 1}"
+        nxt = conn.execute(
+            "SELECT COALESCE(MAX(sort), 0) + 1 FROM freeze_boxes").fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO freeze_boxes(name, tank, n_rows, n_cols, sort, note, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+            (name.strip(), (tank or "").strip(), nr, nc, int(nxt or 1),
+             (note or "").strip(), now, now))
+        bid = cur.lastrowid
+        conn.executemany(
+            "INSERT INTO freeze_slots(box_id, slot_no, status, cell_name, updated_at) "
+            "VALUES(?,?,'','',?)",
+            [(bid, i + 1, now) for i in range(nr * nc)])
+        row = conn.execute(
+            "SELECT b.*, COUNT(s.id) AS total, "
+            "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used "
+            "FROM freeze_boxes b LEFT JOIN freeze_slots s ON s.box_id=b.id "
+            "WHERE b.id=? GROUP BY b.id", (bid,)).fetchone()
+    return _freeze_box_public(row)
+
+
+def update_freeze_box(bid: int, payload: dict) -> bool:
+    sets, args = [], []
+    if "name" in payload:
+        v = (payload.get("name") or "").strip()
+        if not v:
+            raise ValueError("盒子名不能为空")
+        sets.append("name=?")
+        args.append(v)
+    if "tank" in payload:
+        sets.append("tank=?")
+        args.append((payload.get("tank") or "").strip())
+    if "note" in payload:
+        sets.append("note=?")
+        args.append((payload.get("note") or "").strip())
+    if not sets:
+        return False
+    sets.append("updated_at=?")
+    args.append(_now())
+    args.append(int(bid))
+    with tx() as conn:
+        return conn.execute(
+            f"UPDATE freeze_boxes SET {', '.join(sets)} WHERE id=?", args).rowcount > 0
+
+
+def delete_freeze_box(bid: int) -> bool:
+    """删盒：连同格位与流水一起清掉（管理员操作，前端要二次确认）。"""
+    with tx() as conn:
+        cur = conn.execute("DELETE FROM freeze_boxes WHERE id=?", (int(bid),))
+        if cur.rowcount <= 0:
+            return False
+        conn.execute("DELETE FROM freeze_slots WHERE box_id=?", (int(bid),))
+        conn.execute("DELETE FROM freeze_events WHERE box_id=?", (int(bid),))
+    return True
+
+
+def freeze_box_detail(bid: int) -> dict | None:
+    """盒子详情：盒子信息 + 全部格位（网格数据，slot_no 升序）。"""
+    with tx() as conn:
+        row = conn.execute(
+            "SELECT b.*, COUNT(s.id) AS total, "
+            "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used "
+            "FROM freeze_boxes b LEFT JOIN freeze_slots s ON s.box_id=b.id "
+            "WHERE b.id=? GROUP BY b.id", (int(bid),)).fetchone()
+        if not row:
+            return None
+        slots = conn.execute(
+            "SELECT slot_no, status, cell_name FROM freeze_slots "
+            "WHERE box_id=? ORDER BY slot_no", (int(bid),)).fetchall()
+    box = _freeze_box_public(row)
+    box["slots"] = [{"slot_no": int(s["slot_no"]),
+                     "status": s["status"] or "",
+                     "cell_name": s["cell_name"] or ""} for s in slots]
+    return box
+
+
+def freeze_slot_events(bid: int, slot_no: int) -> list:
+    """某一格的存取流水（倒序：最新一条在最上面）。"""
+    with tx() as conn:
+        rows = conn.execute(
+            "SELECT * FROM freeze_events WHERE box_id=? AND slot_no=? "
+            "ORDER BY id DESC", (int(bid), int(slot_no))).fetchall()
+    return [_freeze_event_public(r) for r in rows]
+
+
+def search_freeze_cells(keyword: str, limit: int = 200) -> list:
+    """按细胞名搜**所有在库格位**（跨盒子），供「我要找 A549 在哪几格」用。
+
+    只搜 status='stored' 的格 —— 已经复苏/取走的位置不该出现在结果里，
+    否则查出来一堆空位，等于没查。
+    代次 / 来源 / 冻存日期取该格**最近一条「冻存」记录**（用相关子查询，
+    结果集最多几百条，一次查完比拼 N+1 更省事）。
+    """
+    kw = (keyword or "").strip()
+    if not kw:
+        return []
+    like = f"%{kw}%"
+    sql = (
+        "SELECT s.box_id, s.slot_no, s.cell_name, b.name AS box_name, b.tank, "
+        "  (SELECT e.passage FROM freeze_events e WHERE e.box_id=s.box_id "
+        "     AND e.slot_no=s.slot_no AND e.action='freeze' ORDER BY e.id DESC LIMIT 1) AS passage, "
+        "  (SELECT e.source  FROM freeze_events e WHERE e.box_id=s.box_id "
+        "     AND e.slot_no=s.slot_no AND e.action='freeze' ORDER BY e.id DESC LIMIT 1) AS source, "
+        "  (SELECT e.ev_date FROM freeze_events e WHERE e.box_id=s.box_id "
+        "     AND e.slot_no=s.slot_no AND e.action='freeze' ORDER BY e.id DESC LIMIT 1) AS ev_date "
+        "FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
+        "WHERE s.status='stored' AND s.cell_name LIKE ? "
+        "ORDER BY b.sort, b.id, s.slot_no LIMIT ?"
+    )
+    with tx() as conn:
+        rows = conn.execute(sql, (like, int(limit or 200))).fetchall()
+    out = []
+    for r in rows:
+        src = r["source"] or ""
+        out.append({
+            "box_id": int(r["box_id"]),
+            "box_name": r["box_name"] or "",
+            "tank": r["tank"] or "",
+            "slot_no": int(r["slot_no"]),
+            "cell_name": r["cell_name"] or "",
+            "passage": r["passage"] or "",
+            "source": src,
+            "source_label": FREEZE_SOURCE_LABEL.get(src, src),
+            "date": r["ev_date"] or "",
+        })
+    return out
+
+
+def add_freeze_events_batch(payload: dict, user=None) -> dict:
+    """一次给多个格位写同一条记录（批量冻存 / 批量复苏）。
+
+    ★ 不静默覆盖：
+      · 批量冻存 → 目标格**已经有管**的直接跳过，记进 skipped；
+      · 批量复苏 / 取用 / 废弃 → 目标格**本来就是空的**同样跳过。
+      调用方拿 skipped 去提示用户，比一句「成功」诚实。
+    ★ 全部格位先校验范围，再开始写 —— 有一个越界就整单拒绝，不写一半。
+    """
+    user = user or {}
+    try:
+        bid = int(payload.get("box_id") or 0)
+    except (TypeError, ValueError):
+        raise ValueError("盒子编号不合法")
+    raw = payload.get("slots")
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError("请先选择要处理的格位")
+    slots = []
+    for s in raw:
+        try:
+            v = int(s)
+        except (TypeError, ValueError):
+            raise ValueError("格位编号不合法")
+        if v not in slots:
+            slots.append(v)
+    if len(slots) > 200:
+        raise ValueError("一次最多处理 200 格")
+    action = str(payload.get("action") or "").strip()
+    if action not in _FREEZE_AFTER:
+        raise ValueError("动作不合法")
+    cell = str(payload.get("cell_name") or "").strip()
+    if action == "freeze" and not cell:
+        raise ValueError("冻存需要填写细胞名称")
+    source = _freeze_norm_source(payload.get("source"))
+    ev_date = str(payload.get("ev_date") or "").strip() or datetime.now().strftime("%Y-%m-%d")
+    person = str(payload.get("person") or "").strip()
+    if not person:
+        person = person_label(user) if (user and user.get("username")) else ""
+    passage = str(payload.get("passage") or "").strip()
+    viability = str(payload.get("viability") or "").strip()
+    note = str(payload.get("note") or "").strip()
+    now = _now()
+    added, skipped = [], []
+    with tx() as conn:
+        box = conn.execute("SELECT * FROM freeze_boxes WHERE id=?", (bid,)).fetchone()
+        if not box:
+            raise ValueError("盒子不存在")
+        total = int(box["n_rows"] or 9) * int(box["n_cols"] or 9)
+        for slot in slots:
+            if not (1 <= slot <= total):
+                raise ValueError(f"格位 {slot} 超出范围（1~{total}）")
+        for slot in slots:
+            row = conn.execute(
+                "SELECT status FROM freeze_slots WHERE box_id=? AND slot_no=?",
+                (bid, slot)).fetchone()
+            if row is None:
+                skipped.append(slot)
+                continue
+            st = row["status"] or ""
+            if action == "freeze" and st == "stored":
+                skipped.append(slot)
+                continue
+            if action != "freeze" and st != "stored":
+                skipped.append(slot)
+                continue
+            conn.execute(
+                "INSERT INTO freeze_events(box_id, slot_no, action, cell_name, passage, "
+                "source, ev_date, viability, person, user_id, note, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (bid, slot, action, cell, passage, source, ev_date, viability, person,
+                 int(user.get("id") or 0), note, now))
+            _recalc_slot(conn, bid, slot)
+            added.append(slot)
+    return {"added": added, "skipped": skipped, "action": action,
+            "action_label": FREEZE_ACTION_LABEL.get(action, action)}
+
+
+def _freeze_norm_source(value) -> str:
+    """来源校验：只认 FREEZE_SOURCES 里的键，空值也允许（老记录 / 不想填）。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if s not in FREEZE_SOURCE_LABEL:
+        raise ValueError("来源不合法")
+    return s
+
+
+def _recalc_slot(conn, box_id: int, slot_no: int) -> None:
+    """按「该格最新一条流水」重算格位状态。
+
+    ★ 这是流水可编辑/删除之后的**唯一状态来源**：新增、编辑、删除都要走它。
+      判断口径跟 add_freeze_event 当初写状态时完全一致：
+        最新一条是 freeze → stored + 记下细胞名；其余动作 → 空闲 + 清空细胞名。
+      一条都不剩（全删光）→ 空闲。
+    """
+    last = conn.execute(
+        "SELECT action, cell_name FROM freeze_events "
+        "WHERE box_id=? AND slot_no=? ORDER BY id DESC LIMIT 1",
+        (int(box_id), int(slot_no))).fetchone()
+    if not last:
+        status, name = "", ""
+    else:
+        status = _FREEZE_AFTER.get(last["action"] or "", "")
+        name = (last["cell_name"] or "") if status == "stored" else ""
+    conn.execute(
+        "UPDATE freeze_slots SET status=?, cell_name=?, updated_at=? "
+        "WHERE box_id=? AND slot_no=?",
+        (status, name, _now(), int(box_id), int(slot_no)))
+
+
+def _freeze_event_row(conn, eid: int):
+    return conn.execute("SELECT * FROM freeze_events WHERE id=?", (int(eid),)).fetchone()
+
+
+def add_freeze_event(payload: dict, user=None) -> dict:
+    """记一条存取流水，并把对应格位的状态同步过来。
+
+    校验要点：
+      · 盒子和格位必须真实存在（格位越界 / 盒子被删都会在这里被拦下）
+      · 动作必须是四个之一，**不认识的直接拒**，不静默当成冻存
+      · 「冻存」必须给细胞系名，否则网格上只剩一个色块，等于没记
+      · 来源（人源/大鼠源/…）要么空，要么必须是四个之一
+    """
+    user = user or {}
+    try:
+        bid = int(payload.get("box_id") or 0)
+        slot = int(payload.get("slot_no") or 0)
+    except (TypeError, ValueError):
+        raise ValueError("盒子或格位编号不合法")
+    action = str(payload.get("action") or "").strip()
+    if action not in _FREEZE_AFTER:
+        raise ValueError("动作不合法")
+    cell = str(payload.get("cell_name") or "").strip()
+    if action == "freeze" and not cell:
+        raise ValueError("冻存需要填写细胞名称")
+    source = _freeze_norm_source(payload.get("source"))
+    ev_date = str(payload.get("ev_date") or "").strip() or datetime.now().strftime("%Y-%m-%d")
+    person = str(payload.get("person") or "").strip()
+    if not person:
+        # person_label 在没有账号时兜底成「审核员」，那是审核模块的文案，
+        # 冻存流水里留空更诚实（前端一般会把当前登录人预填进来）。
+        person = person_label(user) if (user and user.get("username")) else ""
+    now = _now()
+    with tx() as conn:
+        box = conn.execute("SELECT * FROM freeze_boxes WHERE id=?", (bid,)).fetchone()
+        if not box:
+            raise ValueError("盒子不存在")
+        total = int(box["n_rows"] or 9) * int(box["n_cols"] or 9)
+        if not (1 <= slot <= total):
+            raise ValueError(f"格位超出范围（1~{total}）")
+        cur = conn.execute(
+            "INSERT INTO freeze_events(box_id, slot_no, action, cell_name, passage, "
+            "source, ev_date, viability, person, user_id, note, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (bid, slot, action, cell, str(payload.get("passage") or "").strip(),
+             source, ev_date, str(payload.get("viability") or "").strip(),
+             person, int(user.get("id") or 0), str(payload.get("note") or "").strip(), now))
+        eid = cur.lastrowid
+        _recalc_slot(conn, bid, slot)
+        ev = _freeze_event_row(conn, eid)
+    return _freeze_event_public(ev)
+
+
+def update_freeze_event(eid: int, payload: dict):
+    """改一条流水。盒子与格位**不允许改**（要挪位置就重新记一条）。
+
+    改完必须重算该格状态 —— 比如把「冻存」改成「复苏」，格子就该回空闲。
+    返回新的 event；单子不存在返回 None。
+    """
+    action = str(payload.get("action") or "").strip()
+    if action and action not in _FREEZE_AFTER:
+        raise ValueError("动作不合法")
+    source = payload.get("source")
+    with tx() as conn:
+        row = _freeze_event_row(conn, eid)
+        if not row:
+            return None
+        row = dict(row)
+        new_action = action or row.get("action") or ""
+        cell = (str(payload.get("cell_name")).strip() if "cell_name" in payload
+                else (row.get("cell_name") or ""))
+        if new_action == "freeze" and not cell:
+            raise ValueError("冻存需要填写细胞名称")
+        sets, args = [], []
+        if action:
+            sets.append("action=?")
+            args.append(action)
+        if "cell_name" in payload:
+            sets.append("cell_name=?")
+            args.append(cell)
+        if "passage" in payload:
+            sets.append("passage=?")
+            args.append(str(payload.get("passage") or "").strip())
+        if source is not None:
+            sets.append("source=?")
+            args.append(_freeze_norm_source(source))
+        if "ev_date" in payload:
+            sets.append("ev_date=?")
+            args.append(str(payload.get("ev_date") or "").strip())
+        if "viability" in payload:
+            sets.append("viability=?")
+            args.append(str(payload.get("viability") or "").strip())
+        if "person" in payload:
+            sets.append("person=?")
+            args.append(str(payload.get("person") or "").strip())
+        if "note" in payload:
+            sets.append("note=?")
+            args.append(str(payload.get("note") or "").strip())
+        if not sets:
+            return _freeze_event_public(row)
+        args.append(int(eid))
+        conn.execute(f"UPDATE freeze_events SET {', '.join(sets)} WHERE id=?", args)
+        _recalc_slot(conn, row["box_id"], row["slot_no"])
+        new = _freeze_event_row(conn, eid)
+    return _freeze_event_public(new)
+
+
+def delete_freeze_event(eid: int) -> bool:
+    """删一条流水，并重算该格状态（删掉最后一条冻存 → 格子回空闲）。"""
+    with tx() as conn:
+        row = _freeze_event_row(conn, eid)
+        if not row:
+            return False
+        conn.execute("DELETE FROM freeze_events WHERE id=?", (int(eid),))
+        _recalc_slot(conn, row["box_id"], row["slot_no"])
+    return True
+
+
+def freeze_summary() -> dict:
+    """全局概览：几个盒子、多少格、在库多少管。"""
+    with tx() as conn:
+        row = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM freeze_boxes) AS boxes, "
+            "(SELECT COUNT(*) FROM freeze_slots) AS slots, "
+            "(SELECT COUNT(*) FROM freeze_slots WHERE status='stored') AS stored"
+        ).fetchone()
+    return {"boxes": int(row["boxes"] or 0), "slots": int(row["slots"] or 0),
+            "stored": int(row["stored"] or 0)}

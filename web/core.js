@@ -115,7 +115,15 @@ function noNameOf(u) {
   const uname = String(u.username || "").trim();
   return !name || name === uname;
 }
-function myPlatform() { return (state.me && state.me.platform) || ""; }
+/* 当前账号的岗位列表。2026-12-10 起一个账号可以同时在多个平台下
+   （后端 users.platform 存 "cell,mol"），老单值数据也吃得下。 */
+function myPlatforms() {
+  const me = state.me || {};
+  if (Array.isArray(me.platforms)) return me.platforms;
+  return String(me.platform || "").split(",").map((s) => s.trim()).filter(Boolean);
+}
+/* 兼容老代码：需要单个平台时取第一个 */
+function myPlatform() { return myPlatforms()[0] || ""; }
 function isReadonly() { return !isAdmin() && !!(state.me && state.me.readonly); }
 /* 能否「新增项目」：管理员恒可；普通账户要看管理员有没有在用户管理里开权限。 */
 function canAddProject() {
@@ -124,7 +132,7 @@ function canAddProject() {
 function canEditPlatform(p) {
   if (isAdmin()) return true;
   if (isReadonly()) return false;
-  return myPlatform() === p;
+  return myPlatforms().includes(p);
 }
 
 /* ------------------------------------------------ HTTP */
@@ -747,6 +755,8 @@ const ICONS = {
   users: '<circle cx="9" cy="8" r="3.2"/><path d="M3 20a6 6 0 0 1 12 0"/><path d="M16 11a3 3 0 1 0 0-6"/><path d="M18 20a6 6 0 0 0-3-5.2"/>',
   notice: '<path d="M3 11v2a1 1 0 0 0 1 1h2l4 4V6L6 10H4a1 1 0 0 0-1 1z"/><path d="M14 7.5a5 5 0 0 1 0 9"/><path d="M17.5 5a9 9 0 0 1 0 14"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 7 19.4l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 13.7H3a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 4.6 7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10.3 3V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9"/>',
+  // 雪花：细胞冻存（六向枝干，别和其它图标混淆）
+  freeze: '<path d="M12 2.5v19"/><path d="M3.7 7.2l16.6 9.6"/><path d="M20.3 7.2L3.7 16.8"/><path d="M12 7.6L9.6 5.2M12 7.6l2.4-2.4M12 16.4l-2.4 2.4M12 16.4l2.4 2.4"/>',
 };
 
 function navItems() {
@@ -756,6 +766,7 @@ function navItems() {
     { key: "month", label: "月末项目统计" },
     { key: "browse", label: "项目库" },
     { key: "worklog", label: "工作日志" },
+    { key: "freeze", label: "细胞冻存" },
   ];
   // 仅管理员：导入项目库 / 全服通告 / 用户管理 / 设置
   if (isAdmin()) {
@@ -779,11 +790,13 @@ function renderNav() {
 function renderUserBox() {
   const u = state.me;
   if (!u) return;
+  const plats = myPlatforms();
+  const platText = plats.map((k) => PLATFORM_LABEL[k] || k).join(" · ");
   const badge = u.role === "admin"
     ? '<span class="ub-badge admin">管理</span>'
-    : `<span class="ub-badge user">${esc(PLATFORM_LABEL[u.platform] || "用户")}</span>`;
+    : `<span class="ub-badge user">${esc(platText || "用户")}</span>`;
   const sub = u.role === "admin" ? "全部权限"
-    : (u.readonly ? "只读岗位" : (PLATFORM_LABEL[u.platform] || "") + "平台 · 可填报");
+    : (u.readonly ? "只读岗位" : `${platText || ""} · 可填报`);
   $("#userBox").innerHTML = `
     <div class="ub-info">
       <div class="ub-name">${esc(u.display_name)}${badge}</div>
@@ -842,6 +855,7 @@ const TITLES = {
   month: ["月末项目统计", "各平台月度填报与导出"],
   browse: ["项目库", "浏览与维护全部项目"],
   worklog: ["工作日志", "记录每日工作 · 仅自己可见"],
+  freeze: ["细胞冻存", "盒位网格 · 冻存与复苏记录"],
   import: ["导入项目库", "从 Excel 导入 / 更新"],
   notice: ["全服通告", "按平台发布通知"],
   users: ["用户管理", "账号与平台岗位"],

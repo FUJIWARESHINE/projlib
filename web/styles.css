@@ -2643,3 +2643,496 @@ td.bk-ops { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; }
 }
 .req-add:hover { transform: translateY(-1px); box-shadow: 0 6px 16px -8px var(--t-repair-fg); }
 .req-add:active { transform: translateY(0) scale(.98); }
+
+/* =========================================================================
+   细胞冻存 · 盒位网格
+   -------------------------------------------------------------------------
+   · 一盒一张卡，卡内是 n_cols 列的方形格位（格子边长封顶 64px，
+     盒子列数少时不至于被拉成一张大脸）
+   · 格位只有两态：空闲（默认）/ 在库（.is-on，绿描边 + 绿编号 + 荧光标签）
+   · 全部颜色走设计令牌，明暗主题自动跟随
+   ========================================================================= */
+/* 页面宽度收窄：网格一行 9 格约 620px，卡片再宽就只剩大片空白 */
+.fz-page { max-width: 720px; }
+
+.fz-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.fz-bar-info { font-size: 13px; color: var(--text2); }
+.fz-bar-info b { color: var(--text); font-weight: 650; }
+.fz-bar-acts { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.fz-ro {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--amber);
+  background: var(--amber-bg);
+}
+
+/* ------------------------------------------------ 搜索细胞名 */
+.fz-search-wrap { position: relative; display: flex; align-items: center; }
+.fz-search-input { width: 170px; height: 32px; font-size: 12.5px; padding-right: 26px; }
+.fz-search-clear {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: var(--gray-bg);
+  color: var(--text3);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fz-search-clear[hidden] { display: none; }
+.fz-search-clear:hover { color: var(--text); }
+.fz-search-res {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: min(340px, 86vw);
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--glass-brd);
+  border-radius: var(--radius-sm);
+  background: var(--panel-solid);
+  box-shadow: var(--shadow);
+  z-index: 40;
+}
+.fz-search-res[hidden] { display: none; }
+html[data-theme="dark"] .fz-search-res { border-color: var(--border); }
+.fz-sr-head {
+  padding: 6px 8px 8px;
+  font-size: 12px;
+  color: var(--text3);
+}
+.fz-sr-head b { color: var(--text2); font-weight: 600; }
+.fz-sr-list { display: flex; flex-direction: column; gap: 2px; }
+.fz-sr {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background .14s var(--ease);
+}
+.fz-sr:hover { background: var(--row-hover); }
+.fz-sr-cell { font-size: 13px; font-weight: 500; color: var(--text); }
+.fz-sr-meta { font-size: 11.5px; color: var(--text3); line-height: 1.5; }
+.fz-sr-meta b { color: var(--text2); font-weight: 500; }
+.fz-sr-empty { padding: 16px 10px; font-size: 12.5px; color: var(--text3); text-align: center; }
+
+/* ------------------------------------------------ 多选操作条
+   ⚠️ 必须放在**网格下方**：放上方的话，一按下鼠标它就从 hidden 变显示，
+      把整个网格往下顶，框选起点会错一行（实测拖 19→27 变成 10-27）。
+      放在网格下方，出现时不会改变网格的位置。 */
+.fz-selbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 20px 16px;
+  padding: 9px 14px;
+  border: 1px solid var(--primary);
+  border-radius: var(--radius-sm);
+  background: var(--panel-solid);
+  box-shadow: 0 10px 26px -16px rgba(16, 24, 40, .55);
+  /* 吸底：9×9 网格很高，操作条的自然位置常在视口外，
+     不吸底的话选完 9 格还得往下滚才看得见按钮 */
+  position: sticky;
+  bottom: 10px;
+  z-index: 15;
+}
+/* ⚠️ 必须显式：.fz-selbar 自己就是 flex，会把 hidden 属性的 display:none 顶掉 */
+.fz-selbar[hidden] { display: none; }
+.fz-selbar-n { font-size: 12.5px; color: var(--text2); }
+.fz-selbar-n b { color: var(--primary-dark); font-weight: 650; }
+html[data-theme="dark"] .fz-selbar-n b { color: var(--primary); }
+.fz-selbar-hint { font-size: 11.5px; color: var(--text3); }
+.fz-selbar-acts { margin-left: auto; display: flex; gap: 6px; }
+
+.fz-batch-slots {
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--gray-bg);
+  font-size: 12.5px;
+  color: var(--text2);
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.fz-box-title { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.fz-box-meta { font-size: 12px; color: var(--text3); }
+.fz-box-meta b { color: var(--text2); font-weight: 600; font-variant-numeric: tabular-nums; }
+.fz-box-acts { display: flex; gap: 8px; align-items: center; }
+
+/* 网格：列数由行内 --cols 决定；宽度封顶，格子保持正方形。
+   user-select:none —— 拖动框选时别把格位编号当文字选上。 */
+.fz-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 9), minmax(0, 1fr));
+  gap: 6px;
+  max-width: calc(var(--cols, 9) * 64px + (var(--cols, 9) - 1) * 6px);
+  margin-inline: auto;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.fz-cell {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  min-height: 34px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--input-bg);
+  color: var(--text3);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  transition: transform .16s var(--ease), border-color .16s var(--ease),
+              background .16s var(--ease), box-shadow .16s var(--ease);
+}
+.fz-cell:hover {
+  transform: translateY(-1px);
+  border-color: rgba(10, 124, 255, .40);
+  box-shadow: 0 8px 18px -12px var(--primary);
+}
+.fz-cell:active { transform: translateY(0) scale(.97); }
+.fz-cell:focus-visible {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(10, 124, 255, .18);
+}
+.fz-no { display: block; font-variant-numeric: tabular-nums; }
+/* 细胞名 = 流光荧光标签：
+   · 底子是绿色 + 一层半透明白做「明暗流动」（白叠绿 = 亮绿，明暗主题自动跟随）
+   · 再叠一条斜切高光扫过（与登录后的流光横幅 / 主按钮同一套语汇）
+   · 按 nth-child 错峰，避免 81 格同时闪成一片 */
+.fz-cell-name {
+  position: absolute;
+  left: 50%;
+  bottom: 3px;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 6px);
+  display: block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--green);
+  background-image: linear-gradient(115deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, .38) 44%,
+    rgba(255, 255, 255, 0) 100%);
+  background-size: 260% 100%;
+  color: var(--panel-solid);
+  /* 高光扫过时白字会被吃掉，补一层淡描边保证任何时刻都读得出来 */
+  text-shadow: 0 0 3px rgba(0, 0, 0, .34);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: center;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  animation: fzTagFlow 4.6s ease-in-out infinite;
+}
+.fz-cell-name::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -45%;
+  width: 55%;
+  /* 淡青绿的高光，不是纯白 —— 纯白会把整条标签刷白、字就没了 */
+  background: linear-gradient(100deg, transparent, rgba(198, 255, 224, .72), transparent);
+  transform: skewX(-18deg);
+  animation: fzTagShine 3.4s ease-in-out infinite;
+  pointer-events: none;
+}
+/* 暗色下亮绿底 + 深色字，再补一圈很淡的外溢光，荧光贴纸的感觉才到位 */
+html[data-theme="dark"] .fz-cell-name {
+  box-shadow: 0 0 10px -2px rgba(62, 213, 152, .6);
+  text-shadow: none;          /* 深色字不需要描边，加了反而糊 */
+}
+@keyframes fzTagFlow {
+  0%, 100% { background-position: 0% 50%; }
+  50%      { background-position: 100% 50%; }
+}
+@keyframes fzTagShine {
+  0%        { left: -45%; }
+  58%, 100% { left: 112%; }
+}
+/* 错峰：四种相位，整片网格看起来是零星地闪，而不是齐刷刷地跳 */
+.fz-cell:nth-child(4n)   .fz-cell-name,
+.fz-cell:nth-child(4n)   .fz-cell-name::after { animation-delay: -1.15s; }
+.fz-cell:nth-child(4n+1) .fz-cell-name,
+.fz-cell:nth-child(4n+1) .fz-cell-name::after { animation-delay: -2.3s; }
+.fz-cell:nth-child(4n+2) .fz-cell-name,
+.fz-cell:nth-child(4n+2) .fz-cell-name::after { animation-delay: -3.45s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .fz-cell-name,
+  .fz-cell-name::after { animation: none; }
+  .fz-cell-name::after { display: none; }
+}
+/* 在库：底色保持中性，靠绿色描边 + 绿编号 + 荧光标签三处一起表达，不靠整块绿底 */
+.fz-cell.is-on { border-color: rgba(16, 160, 92, .55); }
+.fz-cell.is-on .fz-no { color: var(--green); }
+
+/* 暗色下格子的描边与底色都要提一档，否则整片网格糊在一起 */
+html[data-theme="dark"] .fz-cell {
+  background: rgba(255, 255, 255, .045);
+  border-color: rgba(255, 255, 255, .11);
+}
+html[data-theme="dark"] .fz-cell .fz-no { color: var(--text2); }
+html[data-theme="dark"] .fz-cell.is-on { border-color: rgba(62, 213, 152, .62); }
+
+/* 选中的格子：蓝色描边 + 内描边（比 hover 更实，一眼能数清选了几格） */
+.fz-cell.is-sel,
+html[data-theme="dark"] .fz-cell.is-sel {
+  border-color: var(--primary);
+  background: var(--primary-light);
+  box-shadow: inset 0 0 0 1px var(--primary);
+  transform: none;
+}
+.fz-cell.is-sel .fz-no { color: var(--primary); }
+html[data-theme="dark"] .fz-cell.is-sel { background: rgba(10, 124, 255, .18); }
+
+/* ------------------------------------------------ 叠层卡片
+   盒子多了以后，选中的那张完整展开在最上面，其余叠在下面只露一条标题；
+   点标题条就能把它换上来。负 margin + 递减 z-index 造出「一叠纸」的层次。 */
+.fz-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+}
+.fz-tabs-label {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text3);
+  padding-right: 2px;
+}
+.fz-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text2);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: transform .16s var(--ease), border-color .16s var(--ease),
+              background .16s var(--ease), color .16s var(--ease);
+}
+.fz-tab:hover { transform: translateY(-1px); border-color: rgba(10, 124, 255, .38); }
+.fz-tab.active {
+  background: var(--primary-light);
+  border-color: var(--primary);
+  color: var(--primary-dark);
+  font-weight: 500;
+}
+html[data-theme="dark"] .fz-tab.active { color: var(--primary); }
+.fz-tab-n { font-size: 11.5px; color: var(--text3); font-variant-numeric: tabular-nums; }
+.fz-tab.active .fz-tab-n { color: inherit; opacity: .75; }
+
+.fz-stack { display: flex; flex-direction: column; }
+.fz-stack > .fz-box {
+  position: relative;
+  z-index: 20;
+  margin-bottom: 0;
+  border-radius: var(--radius) var(--radius) 18px 18px;
+}
+.fz-mini {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin-top: -12px;
+  padding: 17px 20px 11px;
+  border: 1px solid var(--glass-brd);
+  border-top-color: rgba(16, 24, 40, .06);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  background: var(--card);
+  backdrop-filter: blur(var(--blur)) saturate(160%);
+  -webkit-backdrop-filter: blur(var(--blur)) saturate(160%);
+  box-shadow: 0 -8px 18px -14px rgba(16, 24, 40, .5);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: transform .18s var(--ease), background .18s var(--ease);
+}
+.fz-mini:hover { transform: translateY(-2px); }
+.fz-mini:active { transform: translateY(0) scale(.995); }
+.fz-mini-name { font-size: 13.5px; font-weight: 500; color: var(--text); }
+.fz-mini-meta { font-size: 12px; color: var(--text3); }
+.fz-mini-meta b { color: var(--text2); font-weight: 600; font-variant-numeric: tabular-nums; }
+.fz-mini-hint { margin-left: auto; font-size: 12px; color: var(--primary); opacity: .85; }
+html[data-theme="dark"] .fz-mini {
+  border-color: rgba(255, 255, 255, .09);
+  border-top-color: rgba(255, 255, 255, .04);
+  box-shadow: 0 -8px 18px -14px rgba(0, 0, 0, .8);
+}
+
+/* ------------------------------------------------ 单格弹窗 */
+.fz-slot-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.fz-flag {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text2);
+  background: var(--gray-bg);
+}
+.fz-flag.on { color: var(--green); background: var(--green-bg); }
+.fz-slot-cell { font-size: 13px; font-weight: 500; color: var(--text); }
+.fz-slot-tip { margin-left: auto; font-size: 12px; color: var(--text3); }
+
+.fz-form {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+}
+.fz-row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.fz-row2 + .fz-row2 { margin-top: 12px; }
+.fz-hint {
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: var(--text3);
+  line-height: 1.6;
+}
+
+.fz-hist { margin-top: 20px; }
+.fz-hist h4 {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text2);
+}
+.fz-hist-empty {
+  padding: 14px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text3);
+  font-size: 12.5px;
+  text-align: center;
+}
+.fz-hist-list { display: flex; flex-direction: column; gap: 8px; }
+.fz-hist-item {
+  display: flex;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+}
+.fz-tag {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.fz-tag.freeze { color: var(--green); background: var(--green-bg); }
+.fz-tag.thaw { color: var(--primary); background: var(--blue-bg); }
+.fz-tag.take { color: var(--text2); background: var(--gray-bg); }
+.fz-tag.discard { color: var(--red); background: var(--red-bg); }
+.fz-hist-main { min-width: 0; flex: 1 1 auto; }
+.fz-hist-line { font-size: 12.5px; color: var(--text); line-height: 1.6; }
+.fz-hist-line b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.fz-hist-muted { color: var(--text3); }
+.fz-hist-sub { font-size: 12px; color: var(--text3); line-height: 1.5; }
+
+/* 来源（人源 / 大鼠源 / 小鼠源 / 兔源）：中性小标签，别和动作色抢 */
+.fz-src {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--text2);
+  background: var(--gray-bg);
+}
+
+/* 每条记录的「改 / 删」 */
+.fz-hist-acts { flex: 0 0 auto; display: flex; gap: 2px; align-self: flex-start; }
+.fz-act {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text3);
+  cursor: pointer;
+  transition: color .16s var(--ease), background .16s var(--ease);
+}
+.fz-act:hover { color: var(--primary); background: var(--blue-bg); }
+.fz-act-del:hover { color: var(--red); background: var(--red-bg); }
+.fz-act:active { transform: scale(.94); }
+
+/* 正在修改某条记录时的提示 */
+.fz-editing {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--amber);
+  background: var(--amber-bg);
+}
+
+@media (max-width: 640px) {
+  .fz-row2 { grid-template-columns: 1fr; }
+  .fz-grid { max-width: 100%; gap: 4px; }
+}

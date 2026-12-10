@@ -88,8 +88,10 @@ def register(username: str, password: str, display_name: str = "",
         raise ValueError("用户名至少 3 个字符")
     if len(password or "") < 6:
         raise ValueError("密码至少 6 位")
-    if platform not in db.SIGNUP_LABEL:
+    # 自助注册页仍是单选，但接口层统一支持多平台（"cell,mol"）
+    if not split_platforms(platform):
         raise ValueError("请选择所属岗位（细胞 / 分子 / 病理 / 动物 / 运营 / 设计）")
+    platform = norm_platforms_or_raise(platform)
 
     pw_hash, salt = hash_password(password)
     with db.tx() as conn:
@@ -152,13 +154,13 @@ def update_user(uid: int, display_name: str = None, platform: str = None,
         new_role = row["role"] if role is None else role
         if new_role not in (ROLE_ADMIN, ROLE_USER):
             raise ValueError("角色不合法")
-        # 岗位：管理员为空；普通用户必须合法岗位
+        # 岗位：管理员为空；普通用户**至少一个**合法岗位（支持多平台，逗号分隔）
         if new_role == ROLE_ADMIN:
             new_plat = ""
         else:
-            new_plat = row["platform"] if platform is None else platform
-            if new_plat not in db.SIGNUP_LABEL:
-                raise ValueError("请选择所属岗位")
+            new_plat = row["platform"] if platform is None else norm_platforms_or_raise(platform)
+            if not split_platforms(new_plat):
+                raise ValueError("请至少选择一个岗位")
         new_active = row.get("active", 1) if active is None else (1 if active else 0)
         cur_audit = int(row.get("can_audit") or 0)
         new_audit = cur_audit if can_audit is None else (1 if can_audit else 0)
@@ -194,17 +196,69 @@ def get_user_raw(uid: int):
     return dict(row) if row else None
 
 
+# ------------------------------------------------------------------ 岗位（多平台）
+# 2026-12-10：一个账号可以同时在多个平台下（如「细胞 + 分子」）。
+# 存储仍是 users.platform 一个 TEXT 列，改成**逗号分隔**（"cell,mol"）——
+# 老库里存的单值（"cell"）天然就是合法输入，不需要迁移数据。
+def split_platforms(value) -> list:
+    """把 'cell,mol' / ['cell','mol'] / 'cell' / '' 统一成合法岗位列表。
+
+    认识的岗位才会留下（顺序按输入、自动去重），非法项直接忽略 ——
+    需要「非法就报错」的场景请用 norm_platforms_or_raise。
+    """
+    if isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        raw = str(value or "").replace("；", ",").replace(";", ",").split(",")
+    out = []
+    for k in raw:
+        k = str(k or "").strip()
+        if k and k in db.SIGNUP_LABEL and k not in out:
+            out.append(k)
+    return out
+
+
+def norm_platforms_or_raise(value) -> str:
+    """归一化成逗号分隔字符串；出现不认识的岗位就抛错（写库前用这个）。"""
+    if isinstance(value, (list, tuple, set)):
+        raw = [str(x or "").strip() for x in value]
+    else:
+        raw = [x.strip() for x in
+               str(value or "").replace("；", ",").replace(";", ",").split(",")]
+    keys = [k for k in raw if k]
+    bad = [k for k in keys if k not in db.SIGNUP_LABEL]
+    if bad:
+        raise ValueError("岗位不合法：" + "、".join(bad))
+    out = []
+    for k in keys:
+        if k not in out:
+            out.append(k)
+    return ",".join(out)
+
+
+def user_platforms(user) -> list:
+    """当前账号拥有的岗位列表（_public 里已经算好 platforms 就直接用）。"""
+    user = user or {}
+    if isinstance(user.get("platforms"), list):
+        return list(user["platforms"])
+    return split_platforms(user.get("platform"))
+
+
 def _public(row: dict) -> dict:
-    plat = row.get("platform") or ""
+    plats = split_platforms(row.get("platform"))
+    names = [db.SIGNUP_LABEL.get(k, k) for k in plats]
     return {
         "id": row["id"],
         "username": row["username"],
         "display_name": row.get("display_name") or row["username"],
         "role": row["role"],
         "role_name": ROLE_NAME.get(row["role"], row["role"]),
-        "platform": plat,
-        "platform_name": db.SIGNUP_LABEL.get(plat, "全部平台"),
-        "readonly": plat in db.READONLY_PLATFORMS,
+        "platform": ",".join(plats),          # 兼容老前端：逗号分隔字符串
+        "platforms": plats,                    # 新前端读这个
+        "platform_name": " / ".join(names),
+        # 只读：所有岗位都是只读岗（运营 / 设计）才算；
+        # 同时挂着「细胞 + 运营」的账号以可写为准（有一个能写的平台就不算只读）。
+        "readonly": bool(plats) and all(k in db.READONLY_PLATFORMS for k in plats),
         "can_audit": bool(row.get("can_audit") or 0),
         "can_add_project": bool(row.get("can_add_project") or 0),
         "active": bool(row.get("active", 1)),
@@ -237,10 +291,9 @@ def set_user_active(uid: int, active: bool) -> None:
 
 
 def set_user_platform(uid: int, platform: str) -> None:
-    if platform and platform not in db.SIGNUP_LABEL:
-        raise ValueError("岗位不合法")
+    val = norm_platforms_or_raise(platform)
     with db.tx() as conn:
-        conn.execute("UPDATE users SET platform=? WHERE id=?", (platform, uid))
+        conn.execute("UPDATE users SET platform=? WHERE id=?", (val, uid))
 
 
 def delete_user(uid: int) -> None:
@@ -314,18 +367,17 @@ def is_admin(user) -> bool:
 
 def can_edit_platform(user, platform: str) -> bool:
     """该用户能否填写/修改指定平台板块的数据。
+
     - 管理员：可操作全部平台
-    - 运营 / 设计（只读岗位）：不能填任何板块
-    - 实验员：只能填自己所属平台
+    - 普通账号：**目标平台在本人岗位列表里**才行（支持一人多平台）
+    - 运营 / 设计 是只读岗位，不在 cell/mol/path/animal 里，
+      所以「目标平台是否属于我」这个判定天然就把它们挡住了
     """
     if not user:
         return False
     if is_admin(user):
         return True
-    up = user.get("platform") or ""
-    if up in db.READONLY_PLATFORMS:
-        return False
-    return up == platform
+    return str(platform or "") in user_platforms(user)
 
 
 def can_add_project(user) -> bool:
@@ -343,3 +395,18 @@ def can_add_project(user) -> bool:
     if is_admin(user):
         return True
     return bool(user.get("can_add_project"))
+
+
+def can_edit_freeze(user) -> bool:
+    """细胞冻存模块的写入权限（2026-12-10 用户明确要求收窄）。
+
+    - 管理员：可写
+    - **只有「细胞」平台的账号可写**（一人多平台时，含 cell 就算）
+    - 分子 / 病理 / 动物 / 运营 / 设计：只能看
+    模块本身对所有登录用户可见，删除盒子另外限定为管理员（在接口层判）。
+    """
+    if not user:
+        return False
+    if is_admin(user):
+        return True
+    return "cell" in user_platforms(user)

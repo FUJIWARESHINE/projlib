@@ -7,6 +7,8 @@ __pycache__/
 .tmp-verify/
 .tmp-ui-verify/
 .tmp-bk-verify/
+.tmp-fz-verify/
+.tmp-*/
 .venv-ui/
 .workbuddy/
 *.db

@@ -2268,7 +2268,7 @@ VIEWS.users = async (root) => {
         <table class="tbl">
           <thead><tr>
             <th style="width:150px">用户名</th><th style="width:130px">姓名</th>
-            <th style="width:110px">角色</th><th style="width:120px">所属平台</th>
+            <th style="width:110px">角色</th><th style="width:160px">所属平台</th>
             <th style="width:130px">审核功能</th>
             <th style="width:130px">添加项目</th>
             <th style="width:90px">状态</th><th style="width:150px">上次登录</th>
@@ -2364,6 +2364,8 @@ VIEWS.users = async (root) => {
 
 function rolePlatformFields(role, platform, canAudit, canAdd) {
   const ro = (k) => ["ops", "design"].includes(k);
+  // 岗位支持多选（2026-12-10）：后端 platform 是 "cell,mol" 这样的逗号分隔串
+  const sel = String(platform || "").split(",").map((s) => s.trim()).filter(Boolean);
   return `
     <div class="field" style="margin-top:12px"><label>角色</label>
       <select class="select" id="u_role">
@@ -2371,11 +2373,17 @@ function rolePlatformFields(role, platform, canAudit, canAdd) {
         <option value="admin"${role === "admin" ? " selected" : ""}>管理员</option>
       </select></div>
     <div class="field" style="margin-top:12px" id="platField"${role === "admin" ? ' style="display:none"' : ""}>
-      <label>所属岗位</label>
-      <select class="select" id="u_plat">
-        ${Object.entries(PLATFORM_LABEL).map(([k, v]) =>
-          `<option value="${k}"${k === platform ? " selected" : ""}>${v}${ro(k) ? "（只读）" : ""}</option>`).join("")}
-      </select></div>
+      <label>所属岗位 <span style="color:var(--text3);font-weight:400">（可多选）</span></label>
+      <div class="plat-pick" id="u_plats">
+        ${Object.entries(PLATFORM_LABEL).map(([k, v]) => `
+          <label class="plat-opt${ro(k) ? " ro" : ""}${sel.includes(k) ? " active" : ""}">
+            <input type="checkbox" name="u_plat" value="${k}"${sel.includes(k) ? " checked" : ""}>
+            <span>${v}${ro(k) ? "（只读）" : ""}</span>
+          </label>`).join("")}
+      </div>
+      <div class="hint" style="margin-top:8px">勾多个 = 该账号同时负责多个平台（如「细胞 + 分子」）。
+        运营 / 设计为只读岗位，不能填任何板块。细胞冻存模块只有管理员和含「细胞」的账号能编辑。</div>
+    </div>
     <div class="field" id="auditField" style="margin-top:12px${role === "admin" ? ";display:none" : ""}">
       <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer">
         <input type="checkbox" id="u_audit"${canAudit ? " checked" : ""} style="width:auto;margin-top:3px">
@@ -2409,6 +2417,29 @@ function bindRoleToggle(root) {
   roleSel.addEventListener("change", sync); sync();
 }
 
+/* 岗位多选：点击卡片切换勾选状态并同步高亮。
+   label 包着 checkbox，浏览器默认会再触发一次 input 的 click，
+   所以这里 preventDefault 后手动切，避免「点一下跳两下」。 */
+function bindPlatPick(root) {
+  $$(".plat-opt", root || document).forEach((lab) => {
+    const box = $("input", lab);
+    if (!box) return;
+    const sync = () => lab.classList.toggle("active", box.checked);
+    lab.addEventListener("click", (e) => {
+      e.preventDefault();
+      box.checked = !box.checked;
+      sync();
+    });
+    sync();
+  });
+}
+
+/* 收集当前表单里勾中的岗位，返回逗号分隔串（后端认这个格式） */
+function pickedPlatforms(root) {
+  const boxes = $$('input[name="u_plat"]:checked', root || document);
+  return boxes.map((b) => b.value).join(",");
+}
+
 function newUserDialog() {
   openModal({
     title: "新增账号",
@@ -2427,6 +2458,7 @@ function newUserDialog() {
       <button class="btn btn-primary" data-ok>创建</button>`,
     onMount(root) {
       bindRoleToggle(root);
+      bindPlatPick(root);
       $("[data-ok]", root).addEventListener("click", async () => {
         try {
           const auditBox = $("#u_audit", root);
@@ -2438,7 +2470,7 @@ function newUserDialog() {
               display_name: $("#u_display", root).value.trim(),
               password: $("#u_pwd", root).value,
               role: $("#u_role", root).value,
-              platform: $("#u_plat", root) ? $("#u_plat", root).value : "",
+              platform: pickedPlatforms(root),
               can_audit: !!(auditBox && auditBox.checked),
               can_add_project: !!(addBox && addBox.checked),
             },
@@ -2467,6 +2499,7 @@ function editUserDialog(u, isSelf) {
       <button class="btn btn-primary" data-ok>保存</button>`,
     onMount(root) {
       bindRoleToggle(root);
+      bindPlatPick(root);
       $("[data-ok]", root).addEventListener("click", async () => {
         try {
           const auditBox = $("#u_audit", root);
@@ -2476,7 +2509,7 @@ function editUserDialog(u, isSelf) {
             body: {
               display_name: $("#e_display", root).value.trim(),
               role: $("#u_role", root).value,
-              platform: $("#u_plat", root) ? $("#u_plat", root).value : "",
+              platform: pickedPlatforms(root),
               can_audit: !!(auditBox && auditBox.checked),
               can_add_project: !!(addBox && addBox.checked),
             },

@@ -1,0 +1,821 @@
+/* =========================================================================
+   项目库统计程序 · 细胞冻存
+   -------------------------------------------------------------------------
+   · 左侧「细胞冻存」对所有登录用户可见；**只有管理员和含「细胞」岗位的账号能写**
+   · 一个盒子 = n_rows × n_cols 个格位（默认 9×9 ＝ 81 格），编号 1..N
+   · 叠层卡片：顶部点一个盒子，它就抽到最上面完整展开，其余叠在下面只露标题条
+   · 格位多选：在网格里**拖出一个矩形**框选，或 Ctrl/⌘ 点击逐个增减、
+     Shift 点击从锚点矩形扩展；选完一次填信息，批量冻存 / 批量复苏
+   · 搜索：按细胞名列出**所有在库格位**（跨盒子），点结果直接跳到那一格
+   · 格位只有「有管在库」和「空闲」两态；复苏 / 取用 / 废弃之后立刻回空闲。
+     存取记录可编辑 / 删除，后端每次都会按该格最新一条重算格位状态
+   ========================================================================= */
+"use strict";
+
+const FZ = {
+  boxes: [],
+  summary: { boxes: 0, slots: 0, stored: 0 },
+  actions: [],
+  sources: [],
+  active: 0,           // 当前展开（排在最上）的盒子 id
+  sel: new Set(),      // 当前盒子被选中的格位号
+  anchor: 0,           // Shift 扩展选择的锚点
+  drag: null,          // 正在拖动框选：{start, moved, cols}
+  searchKw: "",
+  searchItems: [],
+  searchBusy: false,
+  searchSeq: 0,
+};
+
+const FZ_TAG_CLASS = { freeze: "freeze", thaw: "thaw", take: "take", discard: "discard" };
+
+function fzToday() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/* 写权限：管理员，或岗位里含「细胞」。与后端 auth.can_edit_freeze 同口径。 */
+function fzCanEdit() {
+  if (isAdmin()) return true;
+  return myPlatforms().includes("cell");
+}
+
+/* ------------------------------------------------ 主视图 */
+VIEWS.freeze = async (root) => {
+  const canWrite = fzCanEdit();
+  root.innerHTML = `
+    <div class="fz-page">
+      <div class="fz-bar">
+        <div class="fz-bar-info" id="fzBarInfo">加载中…</div>
+        <div class="fz-bar-acts">
+          <div class="fz-search-wrap">
+            <input class="input fz-search-input" id="fzSearch" autocomplete="off"
+              placeholder="搜索细胞名" aria-label="搜索在库细胞">
+            <button class="fz-search-clear" id="fzSearchClear" hidden title="清空搜索">×</button>
+            <div class="fz-search-res" id="fzSearchRes" hidden></div>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="fzReload">刷新</button>
+          <button class="btn btn-primary btn-sm" id="fzCreateBox"${canWrite ? "" : " disabled"}
+            title="${canWrite ? "新建一个冻存盒" : "只有管理员和细胞岗位可以新建盒子"}">新建盒子</button>
+        </div>
+      </div>
+      <div id="fzBoxes"><div class="loading">加载中…</div></div>
+    </div>`;
+
+  FZ.active = 0;
+  FZ.sel = new Set();
+  FZ.searchKw = "";
+  FZ.searchItems = [];
+
+  $("#fzReload").addEventListener("click", () => fzLoad(true));
+  $("#fzCreateBox").addEventListener("click", fzNewBoxDialog);
+  fzBindSearch();
+  fzBindGlobal();
+  await fzLoad();
+};
+
+/* document 级监听只绑一次（拖动结束 / Esc 退出多选 / 点空白关搜索面板） */
+function fzBindGlobal() {
+  if (fzBindGlobal.done) return;
+  fzBindGlobal.done = true;
+  document.addEventListener("mouseup", () => fzEndDrag());
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    // 弹窗打开时 Esc 归弹窗管（关闭弹窗），这里别抢
+    if ($("#modalRoot") && $("#modalRoot").innerHTML.trim()) return;
+    if (FZ.sel.size) {
+      FZ.sel = new Set();
+      fzPaintSel();
+    }
+  });
+  document.addEventListener("mousedown", (e) => {
+    const wrap = document.querySelector(".fz-search-wrap");
+    if (wrap && !wrap.contains(e.target)) fzCloseSearch();
+  });
+}
+
+async function fzLoad(notify = false) {
+  const wrap = $("#fzBoxes");
+  if (!wrap) return;
+  wrap.innerHTML = '<div class="loading">加载中…</div>';
+  let d;
+  try {
+    d = (await api("/api/freeze/boxes")).data;
+  } catch (e) {
+    wrap.innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`;
+    return;
+  }
+  FZ.boxes = d.boxes || [];
+  FZ.summary = d.summary || { boxes: 0, slots: 0, stored: 0 };
+  FZ.actions = d.actions || [];
+  FZ.sources = d.sources || [];
+  // 盒子被删 / 换了一批 → 选中集合作废，免得批量操作打到别的盒子
+  if (!FZ.boxes.some((b) => b.id === FZ.active)) {
+    FZ.active = 0;
+    FZ.sel = new Set();
+  }
+  if (FZ.active && FZ.sel.size) {
+    const box = FZ.boxes.find((b) => b.id === FZ.active);
+    const total = box ? box.n_rows * box.n_cols : 0;
+    [...FZ.sel].forEach((s) => { if (s > total) FZ.sel.delete(s); });
+  }
+  const info = $("#fzBarInfo");
+  if (info) {
+    const ro = fzCanEdit() ? "" : ' · <span class="fz-ro">只读</span>';
+    info.innerHTML = `共 <b>${FZ.summary.boxes}</b> 个盒子 · <b>${FZ.summary.slots}</b> 个格位 · 在库 <b>${FZ.summary.stored}</b> 管${ro}`;
+  }
+  fzRender();
+  if (notify) toast("已刷新");
+}
+
+function fzRender() {
+  const wrap = $("#fzBoxes");
+  if (!wrap) return;
+  if (!FZ.boxes.length) {
+    wrap.innerHTML = `
+      <div class="card"><div class="card-body">
+        <div class="empty"><p>还没有冻存盒${fzCanEdit() ? "，点右上角「新建盒子」开始" : ""}</p></div>
+      </div></div>`;
+    return;
+  }
+  if (!FZ.boxes.some((b) => b.id === FZ.active)) FZ.active = FZ.boxes[0].id;
+  const active = FZ.boxes.find((b) => b.id === FZ.active);
+  const others = FZ.boxes.filter((b) => b.id !== active.id);
+
+  const tabs = FZ.boxes.length > 1 ? `
+    <div class="fz-tabs">
+      <span class="fz-tabs-label">选中显示</span>
+      ${FZ.boxes.map((b) => `
+        <button class="fz-tab${b.id === active.id ? " active" : ""}" data-tab="${b.id}"
+          title="${esc(b.name)}">
+          <span class="fz-tab-name">${esc(b.name)}</span>
+          <span class="fz-tab-n">${b.used}/${b.total}</span>
+        </button>`).join("")}
+    </div>` : "";
+
+  wrap.innerHTML = tabs + `
+    <div class="fz-stack">
+      ${fzActiveCardHtml(active)}
+      ${others.map((b, i) => fzMiniHtml(b, i)).join("")}
+    </div>`;
+
+  $$("[data-tab]", wrap).forEach((el) => el.addEventListener("click", () => {
+    FZ.active = Number(el.dataset.tab);
+    FZ.sel = new Set();
+    fzRender();
+  }));
+  $$("[data-open]", wrap).forEach((el) => el.addEventListener("click", () => {
+    FZ.active = Number(el.dataset.open);
+    FZ.sel = new Set();
+    fzRender();
+  }));
+  $$("[data-rename]", wrap).forEach((el) => {
+    const b = FZ.boxes.find((x) => x.id === Number(el.dataset.rename));
+    if (b) el.addEventListener("click", () => fzRenameDialog(b));
+  });
+  $$("[data-delbox]", wrap).forEach((el) => {
+    const b = FZ.boxes.find((x) => x.id === Number(el.dataset.delbox));
+    if (b) el.addEventListener("click", () => fzDeleteBox(b));
+  });
+
+  fzBindGrid(active);
+  fzPaintSel();
+}
+
+/* 展开的那张：完整网格 */
+function fzActiveCardHtml(box) {
+  const canWrite = fzCanEdit();
+  return `
+    <div class="card fz-box">
+      <div class="card-head">
+        <div class="fz-box-title">
+          <h3>${esc(box.name)}</h3>
+          <span class="fz-box-meta">已占用 <b>${box.used}</b> · 空闲 <b>${box.free}</b>${
+            box.tank ? ` · ${esc(box.tank)}` : ""}</span>
+        </div>
+        <div class="fz-box-acts">
+          ${canWrite ? `<button class="btn btn-ghost btn-sm" data-rename="${box.id}"
+            title="修改盒子名称">改名</button>` : ""}
+          ${isAdmin() ? `<button class="btn btn-danger btn-sm" data-delbox="${box.id}"
+            title="删除这个盒子和它的全部记录">删除</button>` : ""}
+        </div>
+      </div>
+
+      <div class="card-body tight">
+        <div class="fz-grid" style="--cols:${box.n_cols}">
+          ${fzCellsHtml(box)}
+        </div>
+      </div>
+
+      ${canWrite ? `
+      <div class="fz-selbar" id="fzSelBar" hidden>
+        <span class="fz-selbar-n">已选 <b id="fzSelCount">0</b> 格</span>
+        <span class="fz-selbar-hint">在格子上拖动可框选，Ctrl / ⌘ 点击增减，Shift 点击成片选</span>
+        <div class="fz-selbar-acts">
+          <button class="btn btn-green btn-sm" id="fzSelFreeze">批量冻存</button>
+          <button class="btn btn-primary btn-sm" id="fzSelThaw">批量复苏</button>
+          <button class="btn btn-ghost btn-sm" id="fzSelClear">取消选择</button>
+        </div>
+      </div>` : ""}
+    </div>`;
+}
+
+/* 叠在下面的薄条：只露标题，点一下换上来 */
+function fzMiniHtml(box, i) {
+  return `
+    <button class="fz-mini" data-open="${box.id}" style="z-index:${12 - i}">
+      <span class="fz-mini-name">${esc(box.name)}</span>
+      <span class="fz-mini-meta">已占用 <b>${box.used}</b> · 空闲 <b>${box.free}</b></span>
+      <span class="fz-mini-hint">点开</span>
+    </button>`;
+}
+
+function fzCellsHtml(box) {
+  return (box.slots || []).map((s) => {
+    const on = s.status === "stored";
+    const name = s.cell_name || "";
+    const sel = FZ.sel.has(s.slot_no) ? " is-sel" : "";
+    const label = `第 ${s.slot_no} 格 · ${on ? "在库" : "空闲"}${name ? " · " + name : ""}`;
+    return `<button class="fz-cell${on ? " is-on" : ""}${sel}" data-box="${box.id}"
+      data-slot="${s.slot_no}" aria-label="${esc(label)}" title="${esc(label)}">
+      <span class="fz-no">${s.slot_no}</span>
+      ${on && name ? `<span class="fz-cell-name">${esc(name)}</span>` : ""}
+    </button>`;
+  }).join("");
+}
+
+/* ------------------------------------------------ 多选（拖动 / Ctrl / Shift） */
+function fzBindGrid(box) {
+  const grid = document.querySelector("#fzBoxes .fz-grid");
+  if (!grid) return;
+  const selBar = $("#fzSelBar");
+  if (selBar) {
+    const bf = $("#fzSelFreeze");
+    const bt = $("#fzSelThaw");
+    const bc = $("#fzSelClear");
+    if (bf) bf.addEventListener("click", () => fzBatchDialog("freeze"));
+    if (bt) bt.addEventListener("click", () => fzBatchDialog("thaw"));
+    if (bc) bc.addEventListener("click", () => {
+      FZ.sel = new Set();
+      fzPaintSel();
+    });
+  }
+  if (!fzCanEdit()) {
+    // 只读账号：不参与框选，点击仍是看记录
+    grid.addEventListener("click", (e) => {
+      const cell = e.target.closest(".fz-cell");
+      if (cell) fzOpenSlot(box.id, Number(cell.dataset.slot));
+    });
+    return;
+  }
+
+  grid.addEventListener("mousedown", (e) => {
+    const cell = e.target.closest(".fz-cell");
+    if (!cell) return;
+    const slot = Number(cell.dataset.slot);
+    e.preventDefault();               // 别让浏览器把格子当文字选中
+    if (e.ctrlKey || e.metaKey) {
+      fzToggleSlot(slot);
+      FZ.anchor = slot;
+      return;
+    }
+    if (e.shiftKey && FZ.anchor) {
+      FZ.sel = new Set(fzRectSlots(box.n_cols, FZ.anchor, slot));
+      fzPaintSel();
+      return;
+    }
+    FZ.anchor = slot;
+    FZ.drag = { start: slot, moved: false, cols: box.n_cols };
+    // 起点先标上，拖动过程中会整块替换
+    FZ.sel = new Set([slot]);
+    fzPaintSel();
+  });
+
+  grid.addEventListener("mouseover", (e) => {
+    if (!FZ.drag) return;
+    const cell = e.target.closest(".fz-cell");
+    if (!cell) return;
+    const slot = Number(cell.dataset.slot);
+    if (slot !== FZ.drag.start) FZ.drag.moved = true;
+    FZ.sel = new Set(fzRectSlots(FZ.drag.cols, FZ.drag.start, slot));
+    fzPaintSel();
+  });
+}
+
+function fzEndDrag() {
+  const d = FZ.drag;
+  if (!d) return;
+  FZ.drag = null;
+  if (d.moved) return;                  // 框选结束，保留选中
+  // 没挪动 = 单击：
+  //   已有选中 → 切换这一格的选中（多选模式）
+  //   没有选中 → 打开这一格的存取记录
+  if (FZ.sel.size > 1 || (FZ.sel.size === 1 && !FZ.sel.has(d.start))) {
+    fzToggleSlot(d.start);
+    return;
+  }
+  const box = FZ.boxes.find((b) => b.id === FZ.active);
+  fzOpenSlot(box ? box.id : FZ.active, d.start);
+}
+
+/* 矩形范围：两格之间按行列围出的所有格位（同一行时就是首尾之间的一串） */
+function fzRectSlots(cols, a, b) {
+  const n = Math.max(1, Number(cols) || 9);
+  const ra = Math.floor((a - 1) / n), ca = (a - 1) % n;
+  const rb = Math.floor((b - 1) / n), cb = (b - 1) % n;
+  const r1 = Math.min(ra, rb), r2 = Math.max(ra, rb);
+  const c1 = Math.min(ca, cb), c2 = Math.max(ca, cb);
+  const out = [];
+  for (let r = r1; r <= r2; r++) {
+    for (let c = c1; c <= c2; c++) out.push(r * n + c + 1);
+  }
+  return out;
+}
+
+function fzToggleSlot(slot) {
+  if (FZ.sel.has(slot)) FZ.sel.delete(slot);
+  else FZ.sel.add(slot);
+  fzPaintSel();
+}
+
+function fzPaintSel() {
+  $$("#fzBoxes .fz-cell").forEach((el) => {
+    el.classList.toggle("is-sel", FZ.sel.has(Number(el.dataset.slot)));
+  });
+  const bar = $("#fzSelBar");
+  if (!bar) return;
+  bar.hidden = FZ.sel.size === 0;
+  const num = $("#fzSelCount");
+  if (num) num.textContent = String(FZ.sel.size);
+}
+
+/* ------------------------------------------------ 批量冻存 / 复苏 */
+function fzBatchDialog(action) {
+  const slots = [...FZ.sel].sort((a, b) => a - b);
+  if (!slots.length) return;
+  const box = FZ.boxes.find((b) => b.id === FZ.active);
+  if (!box) return;
+  const isFreeze = action === "freeze";
+  const preview = slots.length > 12
+    ? slots.slice(0, 12).join("、") + ` … 共 ${slots.length} 格`
+    : slots.join("、");
+  const sourceOpts = ['<option value="">（不填）</option>'].concat(
+    FZ.sources.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`)
+  ).join("");
+
+  openModal({
+    title: `${isFreeze ? "批量冻存" : "批量复苏"} · ${slots.length} 格`,
+    wide: true,
+    body: `
+      <div class="fz-batch-slots">格位：${esc(preview)}</div>
+      <div class="fz-form">
+        <div class="fz-row2">
+          <div class="field"><label>日期</label>
+            <input class="input" type="date" id="fzBDate" value="${fzToday()}"></div>
+          <div class="field"><label>细胞名称${isFreeze ? "" : ' <span style="color:var(--text3);font-weight:400">（可不填）</span>'}</label>
+            <input class="input" id="fzBCell" placeholder="如 A549" maxlength="60"></div>
+        </div>
+        <div class="fz-row2">
+          <div class="field"><label>代次</label>
+            <input class="input" id="fzBPassage" placeholder="如 P3" maxlength="20"></div>
+          <div class="field"><label>来源</label>
+            <select class="select" id="fzBSource">${sourceOpts}</select></div>
+        </div>
+        <div class="fz-row2">
+          ${isFreeze ? "" : `<div class="field"><label>活率</label>
+            <input class="input" id="fzBViability" placeholder="如 92%" maxlength="20"></div>`}
+          <div class="field"><label>操作人</label>
+            <input class="input" id="fzBPerson" value="${esc(personLabel(state.me))}" maxlength="40"></div>
+        </div>
+        <div class="field" style="margin-top:12px"><label>说明</label>
+          <input class="input" id="fzBNote" placeholder="可不填" maxlength="120"></div>
+      </div>
+      <p class="fz-hint">${isFreeze
+        ? "这些格子里已经有管的会自动跳过，不会覆盖原来的记录。"
+        : "本来就是空的格子会自动跳过，不会有副作用。"}</p>`,
+    footer: `<button class="btn btn-ghost" data-close>取消</button>
+             <button class="btn btn-primary" id="fzBSubmit">写入 ${slots.length} 格</button>`,
+    onMount: () => {
+      const btn = $("#fzBSubmit");
+      if (btn) btn.addEventListener("click", () => fzSubmitBatch(action, slots, box.id));
+      const cell = $("#fzBCell");
+      if (cell) cell.focus();
+    },
+  });
+}
+
+async function fzSubmitBatch(action, slots, boxId) {
+  const payload = {
+    box_id: boxId,
+    slots,
+    action,
+    ev_date: $("#fzBDate").value,
+    cell_name: $("#fzBCell").value.trim(),
+    passage: $("#fzBPassage").value.trim(),
+    source: $("#fzBSource").value,
+    viability: $("#fzBViability") ? $("#fzBViability").value.trim() : "",
+    person: $("#fzBPerson").value.trim(),
+    note: $("#fzBNote").value.trim(),
+  };
+  if (action === "freeze" && !payload.cell_name) {
+    toast("冻存要填细胞名称", "error");
+    $("#fzBCell").focus();
+    return;
+  }
+  const btn = $("#fzBSubmit");
+  if (btn) btn.disabled = true;
+  let d;
+  try {
+    d = (await api("/api/freeze/events/batch", { method: "POST", body: payload })).data;
+  } catch (e) {
+    toast(e.message, "error");
+    if (btn) btn.disabled = false;
+    return;
+  }
+  closeModal();
+  FZ.sel = new Set();
+  await fzLoad();
+  const added = d.added || [], skipped = d.skipped || [];
+  if (skipped.length) {
+    const txt = skipped.length > 20
+      ? skipped.slice(0, 20).join("、") + ` … 共 ${skipped.length} 格`
+      : skipped.join("、");
+    alertDialog("部分格位已跳过",
+      `<p>已写入 <b>${added.length}</b> 格，跳过 <b>${skipped.length}</b> 格。</p>
+       <p class="fz-hint">跳过的格位：${esc(txt)}</p>
+       <p class="fz-hint">${action === "freeze"
+         ? "这些格子里原本就有管，为免覆盖已跳过；要改请点开那一格单独处理。"
+         : "这些格子原本是空的，没有可复苏的管。"}</p>`);
+  } else {
+    toast(`已写入 ${added.length} 格`);
+  }
+}
+
+/* ------------------------------------------------ 搜索细胞名 */
+function fzBindSearch() {
+  const input = $("#fzSearch");
+  const clear = $("#fzSearchClear");
+  if (!input) return;
+  let timer = 0;
+  input.addEventListener("input", () => {
+    const kw = input.value.trim();
+    FZ.searchKw = kw;
+    clearTimeout(timer);
+    if (!kw) {
+      FZ.searchItems = [];
+      fzRenderSearch();
+      return;
+    }
+    timer = setTimeout(() => fzDoSearch(kw), 280);
+  });
+  input.addEventListener("focus", () => { if (FZ.searchKw) fzRenderSearch(); });
+  if (clear) clear.addEventListener("click", () => {
+    input.value = "";
+    FZ.searchKw = "";
+    FZ.searchItems = [];
+    fzRenderSearch();
+    input.focus();
+  });
+  fzRenderSearch();
+}
+
+async function fzDoSearch(kw) {
+  const seq = ++FZ.searchSeq;
+  FZ.searchBusy = true;
+  fzRenderSearch();
+  try {
+    const d = (await api("/api/freeze/search?q=" + encodeURIComponent(kw))).data;
+    if (seq !== FZ.searchSeq) return;     // 有更新的输入，丢弃这次结果
+    FZ.searchItems = d.items || [];
+  } catch (e) {
+    if (seq !== FZ.searchSeq) return;
+    FZ.searchItems = [];
+    toast(e.message, "error");
+  } finally {
+    if (seq === FZ.searchSeq) {
+      FZ.searchBusy = false;
+      fzRenderSearch();
+    }
+  }
+}
+
+function fzRenderSearch() {
+  const res = $("#fzSearchRes");
+  const clear = $("#fzSearchClear");
+  if (!res) return;
+  if (clear) clear.hidden = !FZ.searchKw;
+  if (!FZ.searchKw) {
+    res.hidden = true;
+    res.innerHTML = "";
+    return;
+  }
+  res.hidden = false;
+  if (FZ.searchBusy) {
+    res.innerHTML = `<div class="fz-sr-empty">搜索中…</div>`;
+    return;
+  }
+  const items = FZ.searchItems;
+  if (!items.length) {
+    res.innerHTML = `<div class="fz-sr-empty">没有找到在库的「${esc(FZ.searchKw)}」</div>`;
+    return;
+  }
+  res.innerHTML = `
+    <div class="fz-sr-head">找到 <b>${items.length}</b> 个在库格位</div>
+    <div class="fz-sr-list">
+      ${items.map((it) => `
+        <button class="fz-sr" data-gobox="${it.box_id}" data-goslot="${it.slot_no}">
+          <span class="fz-sr-cell">${esc(it.cell_name)}</span>
+          <span class="fz-sr-meta">
+            <b>${esc(it.box_name)}</b> · 第 ${it.slot_no} 格${
+              it.passage ? " · " + esc(it.passage) : ""}${
+              it.source_label ? " · " + esc(it.source_label) : ""}${
+              it.date ? " · " + esc(it.date) : ""}
+          </span>
+        </button>`).join("")}
+    </div>`;
+  $$("[data-gobox]", res).forEach((el) => el.addEventListener("click", () => {
+    const bid = Number(el.dataset.gobox);
+    const slot = Number(el.dataset.goslot);
+    FZ.active = bid;
+    FZ.sel = new Set();
+    FZ.searchKw = "";
+    FZ.searchItems = [];
+    const input = $("#fzSearch");
+    if (input) input.value = "";
+    fzRenderSearch();
+    fzRender();
+    fzOpenSlot(bid, slot);
+  }));
+}
+
+function fzCloseSearch() {
+  FZ.searchKw = "";
+  FZ.searchItems = [];
+  const input = $("#fzSearch");
+  if (input) input.value = "";
+  fzRenderSearch();
+}
+
+/* ------------------------------------------------ 单格：存取记录 */
+async function fzOpenSlot(boxId, slotNo, editEv = null) {
+  let box, events;
+  try {
+    const [rd, re] = await Promise.all([
+      api(`/api/freeze/boxes/${boxId}`),
+      api(`/api/freeze/events?box=${boxId}&slot=${slotNo}`),
+    ]);
+    box = rd.data.box;
+    events = re.data.events || [];
+  } catch (e) {
+    toast(e.message, "error");
+    return;
+  }
+  const cur = (box.slots || []).find((s) => s.slot_no === slotNo) || { status: "", cell_name: "" };
+  const on = cur.status === "stored";
+  const canWrite = fzCanEdit();
+  const editing = !!editEv;
+  const ev = editEv || {};
+
+  const actionOpts = FZ.actions.map((a) => {
+    const dflt = editing ? a.key === ev.action : (on ? a.key === "thaw" : a.key === "freeze");
+    return `<option value="${esc(a.key)}"${dflt ? " selected" : ""}>${esc(a.label)}</option>`;
+  }).join("");
+  const sourceOpts = ['<option value="">（不填）</option>'].concat(
+    FZ.sources.map((s) => `<option value="${esc(s.key)}"${s.key === (ev.source || "") ? " selected" : ""}>${esc(s.label)}</option>`)
+  ).join("");
+
+  const body = `
+    <div class="fz-slot-head">
+      <span class="fz-flag${on ? " on" : ""}">${on ? "在库" : "空闲"}</span>
+      ${on && cur.cell_name ? `<span class="fz-slot-cell">${esc(cur.cell_name)}</span>` : ""}
+      ${editing ? '<span class="fz-editing">正在修改一条记录</span>' : ""}
+      <span class="fz-slot-tip">共 ${events.length} 条记录</span>
+    </div>
+
+    ${canWrite ? `
+    <div class="fz-form">
+      <div class="fz-row2">
+        <div class="field"><label>动作</label>
+          <select class="select" id="fzEvAction">${actionOpts}</select></div>
+        <div class="field"><label>日期</label>
+          <input class="input" type="date" id="fzEvDate" value="${esc(ev.date || fzToday())}"></div>
+      </div>
+      <div class="fz-row2">
+        <div class="field"><label>细胞名称</label>
+          <input class="input" id="fzEvCell" value="${esc(editing ? ev.cell_name : cur.cell_name)}"
+            placeholder="如 HeLa" maxlength="60"></div>
+        <div class="field"><label>代次</label>
+          <input class="input" id="fzEvPassage" value="${esc(ev.passage || "")}"
+            placeholder="如 P3" maxlength="20"></div>
+      </div>
+      <div class="fz-row2">
+        <div class="field"><label>来源</label>
+          <select class="select" id="fzEvSource">${sourceOpts}</select></div>
+        <div class="field"><label>活率（复苏时填）</label>
+          <input class="input" id="fzEvViability" value="${esc(ev.viability || "")}"
+            placeholder="如 92%" maxlength="20"></div>
+      </div>
+      <div class="fz-row2">
+        <div class="field"><label>操作人</label>
+          <input class="input" id="fzEvPerson" value="${esc(editing ? ev.person : personLabel(state.me))}"
+            maxlength="40"></div>
+        <div class="field"><label>说明</label>
+          <input class="input" id="fzEvNote" value="${esc(ev.note || "")}"
+            placeholder="可不填" maxlength="120"></div>
+      </div>
+    </div>` : `<div class="fz-hint">只有管理员和「细胞」岗位可以记录存取，当前账号只能查看。</div>`}
+
+    <div class="fz-hist">
+      <h4>存取记录</h4>
+      ${fzEventsHtml(events, canWrite)}
+    </div>`;
+
+  const footer = canWrite
+    ? (editing
+      ? `<button class="btn btn-ghost" id="fzEvCancel">取消修改</button>
+         <button class="btn btn-primary" id="fzEvSave">保存修改</button>`
+      : `<button class="btn btn-ghost" data-close>关闭</button>
+         <button class="btn btn-primary" id="fzEvSave">记一笔</button>`)
+    : `<button class="btn btn-ghost" data-close>关闭</button>`;
+
+  openModal({
+    title: `${box.name} · 第 ${slotNo} 格`,
+    wide: true,
+    body,
+    footer,
+    onMount: () => {
+      const save = $("#fzEvSave");
+      if (save) save.addEventListener("click", () => fzSubmitEvent(boxId, slotNo, editEv));
+      const cancel = $("#fzEvCancel");
+      if (cancel) cancel.addEventListener("click", () => fzOpenSlot(boxId, slotNo));
+      $$("[data-editev]", document).forEach((el) => el.addEventListener("click", () => {
+        const target = events.find((x) => x.id === Number(el.dataset.editev));
+        if (target) fzOpenSlot(boxId, slotNo, target);
+      }));
+      $$("[data-delev]", document).forEach((el) => el.addEventListener("click", () => {
+        fzDeleteEvent(Number(el.dataset.delev), boxId, slotNo);
+      }));
+    },
+  });
+}
+
+function fzEventsHtml(events, canWrite) {
+  if (!events.length) {
+    return `<div class="fz-hist-empty">这一格还没有存取记录</div>`;
+  }
+  return `<div class="fz-hist-list">${events.map((e) => `
+    <div class="fz-hist-item">
+      <span class="fz-tag ${FZ_TAG_CLASS[e.action] || ""}">${esc(e.action_label)}</span>
+      <div class="fz-hist-main">
+        <div class="fz-hist-line">
+          <b>${esc(e.date || (e.created_at || "").slice(0, 10))}</b>
+          ${e.cell_name ? ` · ${esc(e.cell_name)}` : ""}
+          ${e.passage ? ` · ${esc(e.passage)}` : ""}
+          ${e.source_label ? `<span class="fz-src">${esc(e.source_label)}</span>` : ""}
+          ${e.viability ? `<span class="fz-hist-muted">· 活率 ${esc(e.viability)}</span>` : ""}
+        </div>
+        <div class="fz-hist-sub">${esc(e.person || "—")}${e.note ? ` · ${esc(e.note)}` : ""}</div>
+      </div>
+      ${canWrite ? `<div class="fz-hist-acts">
+        <button class="fz-act" data-editev="${e.id}" title="修改这条记录">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+        </button>
+        <button class="fz-act fz-act-del" data-delev="${e.id}" title="删除这条记录">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
+        </button>
+      </div>` : ""}
+    </div>`).join("")}</div>`;
+}
+
+async function fzSubmitEvent(boxId, slotNo, editEv = null) {
+  const action = $("#fzEvAction").value;
+  const payload = {
+    action,
+    ev_date: $("#fzEvDate").value,
+    cell_name: $("#fzEvCell").value.trim(),
+    passage: $("#fzEvPassage").value.trim(),
+    source: $("#fzEvSource").value,
+    viability: $("#fzEvViability").value.trim(),
+    person: $("#fzEvPerson").value.trim(),
+    note: $("#fzEvNote").value.trim(),
+  };
+  if (action === "freeze" && !payload.cell_name) {
+    toast("冻存要填细胞名称", "error");
+    $("#fzEvCell").focus();
+    return;
+  }
+  const btn = $("#fzEvSave");
+  if (btn) btn.disabled = true;
+  try {
+    if (editEv) {
+      await api(`/api/freeze/events/${editEv.id}`, { method: "PUT", body: payload });
+    } else {
+      await api("/api/freeze/events", { method: "POST", body: { ...payload, box_id: boxId, slot_no: slotNo } });
+    }
+  } catch (e) {
+    toast(e.message, "error");
+    if (btn) btn.disabled = false;
+    return;
+  }
+  toast(editEv ? "已保存修改" : "已记录");
+  await fzLoad();
+  fzOpenSlot(boxId, slotNo);      // 回到查看态，最新流水排最上
+}
+
+function fzDeleteEvent(eid, boxId, slotNo) {
+  if (!confirm("删除这条存取记录？\n\n删除后这一格的状态会按剩余记录重新计算。")) return;
+  api(`/api/freeze/events/${eid}`, { method: "DELETE" })
+    .then(async () => {
+      toast("已删除");
+      await fzLoad();
+      fzOpenSlot(boxId, slotNo);
+    })
+    .catch((e) => toast(e.message, "error"));
+}
+
+/* ------------------------------------------------ 盒子管理 */
+function fzNewBoxDialog() {
+  openModal({
+    title: "新建冻存盒子",
+    body: `
+      <div class="field"><label>盒子名称</label>
+        <input class="input" id="fzBoxName" placeholder="留空自动命名（盒子 N）" maxlength="40"></div>
+      <div class="fz-row2" style="margin-top:12px">
+        <div class="field"><label>行数</label>
+          <input class="input" id="fzBoxRows" type="number" min="1" max="30" value="9"></div>
+        <div class="field"><label>列数</label>
+          <input class="input" id="fzBoxCols" type="number" min="1" max="30" value="9"></div>
+      </div>
+      <div class="field" style="margin-top:12px"><label>液氮罐（可选）</label>
+        <input class="input" id="fzBoxTank" placeholder="例如 1 号罐" maxlength="40"></div>
+      <p class="fz-hint">默认 9×9 ＝ 81 格，格位编号从 1 开始，按行从左到右。</p>`,
+    footer: `<button class="btn btn-ghost" data-close>取消</button>
+             <button class="btn btn-primary" id="fzBoxCreate">创建</button>`,
+    onMount: () => {
+      const b = $("#fzBoxCreate");
+      if (b) b.addEventListener("click", fzDoCreateBox);
+      const n = $("#fzBoxName");
+      if (n) n.focus();
+    },
+  });
+}
+
+async function fzDoCreateBox() {
+  const payload = {
+    name: $("#fzBoxName").value.trim(),
+    n_rows: Number($("#fzBoxRows").value || 9),
+    n_cols: Number($("#fzBoxCols").value || 9),
+    tank: $("#fzBoxTank").value.trim(),
+  };
+  const btn = $("#fzBoxCreate");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api("/api/freeze/boxes", { method: "POST", body: payload });
+    FZ.active = (r.data && r.data.box && r.data.box.id) || FZ.active;   // 新盒子直接展开
+    FZ.sel = new Set();
+  } catch (e) {
+    toast(e.message, "error");
+    if (btn) btn.disabled = false;
+    return;
+  }
+  closeModal();
+  toast("盒子已创建");
+  await fzLoad();
+}
+
+function fzRenameDialog(box) {
+  openModal({
+    title: "重命名盒子",
+    body: `<div class="field"><label>盒子名称</label>
+        <input class="input" id="fzRenameInput" value="${esc(box.name)}" maxlength="40"></div>
+      <p class="fz-hint">行列数（${box.n_rows} × ${box.n_cols}）建盒后不可修改。</p>`,
+    footer: `<button class="btn btn-ghost" data-close>取消</button>
+             <button class="btn btn-primary" id="fzRenameSave">保存</button>`,
+    onMount: () => {
+      const input = $("#fzRenameInput");
+      if (input) { input.focus(); input.select(); }
+      $("#fzRenameSave").addEventListener("click", async () => {
+        const name = input.value.trim();
+        if (!name) { toast("盒子名不能为空", "error"); return; }
+        try {
+          await api(`/api/freeze/boxes/${box.id}`, { method: "PUT", body: { name } });
+        } catch (e) { toast(e.message, "error"); return; }
+        closeModal();
+        toast("已保存");
+        await fzLoad();
+      });
+    },
+  });
+}
+
+function fzDeleteBox(box) {
+  if (!confirm(`确定删除「${box.name}」？\n\n这个盒子里的 ${box.used} 条在库记录和全部存取流水都会一起删掉，无法恢复。`)) return;
+  api(`/api/freeze/boxes/${box.id}`, { method: "DELETE" })
+    .then(async () => {
+      if (FZ.active === box.id) { FZ.active = 0; FZ.sel = new Set(); }
+      toast("已删除");
+      await fzLoad();
+    })
+    .catch((e) => toast(e.message, "error"));
+}

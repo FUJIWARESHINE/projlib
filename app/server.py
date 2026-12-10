@@ -1087,7 +1087,7 @@ def api_create_user(_q, body):
             user = auth.register(
                 username=body.get("username"), password=body.get("password"),
                 display_name=body.get("display_name"),
-                platform=(body.get("platform") or "").strip(),
+                platform=body.get("platform") or "",
             )
             # 新建时就把权限带上：审核功能 / 添加项目（都只对普通用户有意义）
             flags = {}
@@ -1114,7 +1114,8 @@ def api_update_user(_q, body, uid):
         if "role" in body:
             fields["role"] = body.get("role")
         if "platform" in body:
-            fields["platform"] = (body.get("platform") or "").strip()
+            # 支持多平台：传 "cell,mol" 或列表，归一化在 auth 里做
+            fields["platform"] = body.get("platform") or ""
         if "active" in body:
             fields["active"] = bool(body["active"])
         if "can_audit" in body:
@@ -1450,6 +1451,141 @@ def api_worklog_summary(query, _b, ctx):
     if not (1 <= month <= 12):
         return fail("月份应在 1~12 之间", 400)
     return ok(db.worklog_summary(uid, year, month))
+
+
+# ================================================================ 细胞冻存
+# 模型：一个盒子 = 一组 n_rows×n_cols 格位（默认 9×9＝81）；点格子看它的存取流水。
+# 写操作统一过 _need_freeze_write（只读岗位挡在外面），删盒子仅管理员。
+def _need_freeze_write(ctx):
+    """写操作前的权限闸：不允许写就返回错误 payload，可写返回 None。
+
+    口径见 auth.can_edit_freeze —— 管理员 + 岗位含「细胞」。
+    注意提示语别写成「只读岗位」：分子 / 病理 / 动物 并不是只读岗，
+    他们只是没有冻存模块的写权限。
+    """
+    user = (ctx or {}).get("user") or {}
+    if not auth.can_edit_freeze(user):
+        return fail("只有管理员和「细胞」岗位可以修改冻存记录", 403)
+    return None
+
+
+def api_freeze_boxes(_q, _b):
+    return ok({
+        "boxes": db.list_freeze_boxes(),
+        "summary": db.freeze_summary(),
+        "actions": [{"key": k, "label": v} for k, v in db.FREEZE_ACTIONS],
+        "sources": [{"key": k, "label": v} for k, v in db.FREEZE_SOURCES],
+    })
+
+
+def api_freeze_create_box(_q, body, ctx):
+    deny = _need_freeze_write(ctx)
+    if deny:
+        return deny
+    try:
+        box = db.create_freeze_box(body.get("name") or "", body.get("n_rows") or 9,
+                                   body.get("n_cols") or 9, body.get("tank") or "",
+                                   body.get("note") or "")
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"box": box})
+
+
+def api_freeze_update_box(_q, body, bid, ctx):
+    deny = _need_freeze_write(ctx)
+    if deny:
+        return deny
+    try:
+        changed = db.update_freeze_box(bid, body)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    if not changed:
+        return fail("盒子不存在，或没有需要保存的改动", 404)
+    return ok(True)
+
+
+def api_freeze_delete_box(_q, _b, bid, ctx):
+    deny = _need_freeze_write(ctx)
+    if deny:
+        return deny
+    if not auth.is_admin((ctx or {}).get("user") or {}):
+        return fail("只有管理员能删除盒子", 403)
+    if not db.delete_freeze_box(bid):
+        return fail("盒子不存在", 404)
+    return ok(True)
+
+
+def api_freeze_box_detail(_q, _b, bid):
+    box = db.freeze_box_detail(bid)
+    if not box:
+        return fail("盒子不存在", 404)
+    return ok({"box": box})
+
+
+def api_freeze_events(query, _b):
+    """某一格的存取流水。⚠️ parse_qs 的值是列表，必须取 [0]。"""
+    try:
+        bid = int(query.get("box", ["0"])[0] or 0)
+        slot = int(query.get("slot", ["0"])[0] or 0)
+    except (TypeError, ValueError):
+        return fail("参数不正确", 400)
+    if not bid or not slot:
+        return fail("缺少盒子或格位编号", 400)
+    return ok({"events": db.freeze_slot_events(bid, slot),
+               "box_id": bid, "slot_no": slot})
+
+
+def api_freeze_add_event(_q, body, ctx):
+    deny = _need_freeze_write(ctx)
+    if deny:
+        return deny
+    try:
+        ev = db.add_freeze_event(body, (ctx or {}).get("user") or {})
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"event": ev})
+
+
+def api_freeze_update_event(_q, body, eid, ctx):
+    """改一条存取记录。盒子/格位不允许改（挪位置就重新记一条），改完后端会重算格位状态。"""
+    deny = _need_freeze_write(ctx)
+    if deny:
+        return deny
+    try:
+        ev = db.update_freeze_event(eid, body)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    if ev is None:
+        return fail("记录不存在", 404)
+    return ok({"event": ev})
+
+
+def api_freeze_delete_event(_q, _b, eid, ctx):
+    deny = _need_freeze_write(ctx)
+    if deny:
+        return deny
+    if not db.delete_freeze_event(eid):
+        return fail("记录不存在", 404)
+    return ok(True)
+
+
+def api_freeze_search(query, _b):
+    """按细胞名搜在库格位（跨盒子）。只读接口，所有登录用户都能用。"""
+    q = query.get("q", [""])[0]
+    items = db.search_freeze_cells(q)
+    return ok({"items": items, "count": len(items), "keyword": q.strip()})
+
+
+def api_freeze_batch(_q, body, ctx):
+    """批量冻存 / 复苏：一次给选中的多个格位写同一条记录。"""
+    deny = _need_freeze_write(ctx)
+    if deny:
+        return deny
+    try:
+        res = db.add_freeze_events_batch(body, (ctx or {}).get("user") or {})
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok(res)
 
 
 def api_update_settings(_q, body):
@@ -1875,6 +2011,18 @@ ROUTES = [
     ("GET", re.compile(r"^/api/worklogs/summary$"), api_worklog_summary),
     ("PUT", re.compile(r"^/api/worklogs/(\d+)$"), api_worklog_update),
     ("DELETE", re.compile(r"^/api/worklogs/(\d+)$"), api_worklog_delete),
+    # ---- 细胞冻存（所有登录用户可看；只读岗位不可写；删盒仅管理员）
+    ("GET", re.compile(r"^/api/freeze/boxes$"), api_freeze_boxes),
+    ("POST", re.compile(r"^/api/freeze/boxes$"), api_freeze_create_box),
+    ("GET", re.compile(r"^/api/freeze/boxes/(\d+)$"), api_freeze_box_detail),
+    ("PUT", re.compile(r"^/api/freeze/boxes/(\d+)$"), api_freeze_update_box),
+    ("DELETE", re.compile(r"^/api/freeze/boxes/(\d+)$"), api_freeze_delete_box),
+    ("GET", re.compile(r"^/api/freeze/events$"), api_freeze_events),
+    ("POST", re.compile(r"^/api/freeze/events$"), api_freeze_add_event),
+    ("POST", re.compile(r"^/api/freeze/events/batch$"), api_freeze_batch),
+    ("PUT", re.compile(r"^/api/freeze/events/(\d+)$"), api_freeze_update_event),
+    ("DELETE", re.compile(r"^/api/freeze/events/(\d+)$"), api_freeze_delete_event),
+    ("GET", re.compile(r"^/api/freeze/search$"), api_freeze_search),
     # ---- 消息中心（所有登录用户可用；按角色广播 + 各人各自的已读状态）
     ("GET", re.compile(r"^/api/notifications$"), api_notifications),
     ("POST", re.compile(r"^/api/notifications/read$"), api_notifications_read),
@@ -1923,7 +2071,10 @@ CTX_AWARE = {api_auth_me, api_create_month, api_month_detail,
              api_broadcasts, api_broadcast_create, api_broadcast_reads,
              api_broadcast_delete,
              api_worklogs_list, api_worklog_create, api_worklog_update,
-             api_worklog_delete, api_worklog_summary}
+             api_worklog_delete, api_worklog_summary,
+             api_freeze_create_box, api_freeze_update_box, api_freeze_delete_box,
+             api_freeze_add_event, api_freeze_update_event, api_freeze_delete_event,
+             api_freeze_batch}
 
 # 启动自检：凡在 CTX_AWARE 里的处理函数，必须把 ctx 声明为关键字参数（不能占前三个位置）
 # 否则 _call 会因「位置参数 + 关键字参数」冲突抛 TypeError。
