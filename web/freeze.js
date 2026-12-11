@@ -171,10 +171,10 @@ function fzRender() {
 
   $$("[data-tab]", wrap).forEach((el) => el.addEventListener("click", () => {
     if (Number(el.dataset.tab) === FZ.active) return;
-    fzSwitch(Number(el.dataset.tab));
+    fzSwitch(Number(el.dataset.tab), el);
   }));
   $$("[data-open]", wrap).forEach((el) => el.addEventListener("click", () => {
-    fzSwitch(Number(el.dataset.open));
+    fzSwitch(Number(el.dataset.open), el);
   }));
   $$("[data-rename]", wrap).forEach((el) => {
     const b = FZ.boxes.find((x) => x.id === Number(el.dataset.rename));
@@ -191,22 +191,50 @@ function fzRender() {
   fzWatchGrid();         // 布局定稿后（以及之后每次尺寸变化）再量一遍
 }
 
-/* 切换盒子：**只让被选中这一张动**，其余折叠条原地不动。
-   （2026-12-11 再改：之前做的是整行宽度过渡，所有折叠条跟着一起抽动，看着很晃。
-     现在布局一次性落位，只有新卡片自己从右侧滑一点 + 淡入就位，
-     其它条一动不动 —— 换没换一眼能看出来，又不晃眼。） */
-function fzSwitch(id) {
+/* 切换盒子：被点的那一条「抽出来，放到最前面」。
+   —— 只动这一张卡片，其余折叠条原地不动（2026-12-11 用户要求）。
+   做法是 FLIP：先量下被点那条的矩形，重绘后把新卡用 transform 摆回那个位置
+   （translateX + scaleX，竖向尺寸本来就一样），再动画回自己的位置。
+   中间先「抬起」一下（-14px + 影子变深），看着就是被从卡堆里抽出来放上去。 */
+function fzSwitch(id, fromEl) {
   if (!id) return;
+  const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const isFold = !!(fromEl && fromEl.classList.contains("fz-fold"));
+  const fromRect = (isFold && !reduce) ? fromEl.getBoundingClientRect() : null;
+
   FZ.active = id;
   FZ.sel = new Set();
   fzRender();
 
-  const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  if (reduce) return;
   const card = document.querySelector("#fzBoxes .fz-box");
   if (!card) return;
-  card.classList.add("fz-card-rise");
-  setTimeout(() => card.classList.remove("fz-card-rise"), 480);
+
+  if (!fromRect) {
+    // 从顶部 tab 切、或用户禁用了动效：只做淡入
+    if (reduce) return;
+    card.classList.add("fz-card-rise");
+    setTimeout(() => card.classList.remove("fz-card-rise"), 480);
+    return;
+  }
+
+  const to = card.getBoundingClientRect();
+  if (!to.width || !fromRect.width) return;
+  // 让卡片的左边缘先和被点那条折叠条的左边缘对齐，再「从右往左抽出来」：
+  // 只翻译 + clip-path 揭示，不做 scaleX（缩放会把格子压成一堆竖条纹，很脏）。
+  // 先露出来的是卡片的左边那一截（盒子标题），再一点点展开。
+  const dx = Math.round(fromRect.left - to.left);
+  const clip0 = Math.max(0, Math.round(to.width - fromRect.width));
+  card.style.zIndex = "50";           // 抽出来的那张要压住整叠
+  const anim = card.animate([
+    { transform: `translate(${dx}px, -2px)`, clipPath: `inset(0 ${clip0}px 0 0)`, opacity: .35 },
+    { transform: `translate(${dx}px, -18px)`, clipPath: `inset(0 ${clip0}px 0 0)`, opacity: 1, offset: .26 },
+    { transform: `translate(${Math.round(dx * .45)}px, -10px)`,
+      clipPath: `inset(0 ${Math.round(clip0 * .45)}px 0 0)`, opacity: 1, offset: .68 },
+    { transform: "translate(0px, 0px)", clipPath: "inset(0 0px 0 0)", opacity: 1 },
+  ], { duration: 540, easing: "cubic-bezier(.33, 0, .25, 1)" });
+  anim.onfinish = () => {
+    card.style.zIndex = "";
+  };
 }
 
 /* 展开的那张：完整网格 */
