@@ -95,6 +95,12 @@ function fzBindGlobal() {
     const wrap = document.querySelector(".fz-search-wrap");
     if (wrap && !wrap.contains(e.target)) fzCloseSearch();
   });
+  // 窗口缩放会改变格子宽度 → 名字要重新量一次（防抖，别每帧都量 81 个）
+  let fitT = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(fitT);
+    fitT = setTimeout(fzFitCellNames, 140);
+  });
 }
 
 async function fzLoad(notify = false) {
@@ -181,6 +187,8 @@ function fzRender() {
 
   fzBindGrid(active);
   fzPaintSel();
+  fzFitCellNames();      // 名字长的格子缩小字号，保证一行放得下
+  fzWatchGrid();         // 布局定稿后（以及之后每次尺寸变化）再量一遍
 }
 
 /* 切换盒子：**只让被选中这一张动**，其余折叠条原地不动。
@@ -370,6 +378,51 @@ function fzPaintSel() {
   bar.hidden = FZ.sel.size === 0;
   const num = $("#fzSelCount");
   if (num) num.textContent = String(FZ.sel.size);
+}
+
+/* 细胞名字自适应宽度：名字长就把字号往下缩，保证**一行放得下**；
+   放得下时保持默认字号不动。格子宽度会变（切盒子 / 拉窗口），所以要重算。 */
+function fzFitCellNames() {
+  const names = $$("#fzBoxes .fz-cell-name");
+  if (!names.length) return;
+  const PAD = 12;                       // 气泡左右内边距合计，不随字号变
+  const range = document.createRange();
+  names.forEach((el) => {
+    el.style.fontSize = "";             // 先回默认，再按需缩
+    const cell = el.parentElement;
+    if (!cell) return;
+    // 气泡的 max-width 就是 padding box 宽减 8（见 styles.css）
+    const room = cell.clientWidth - 8;  // 气泡可用总宽
+    const avail = room - PAD - 2;       // 文字可用宽（留 2px 余量，卡太紧会被省略号吃掉）
+    if (avail <= 6) return;
+    // ⚠️ 别用 el.scrollWidth 量文字：气泡上还挂着一个扫光伪元素（::after 会跑到 112%），
+    //    它会把 scrollWidth 撑大，量出来的宽度跟着动画相位跳，字号就被乱缩。
+    //    Range 量的是文字本身，不受伪元素影响。
+    range.selectNodeContents(el);
+    let tw = range.getBoundingClientRect().width;
+    if (tw <= avail) return;            // 放得下 → 维持原字号
+    const base = parseFloat(getComputedStyle(el).fontSize) || 12;
+    let fs = Math.max(8, Math.min(base, base * avail / tw));
+    el.style.fontSize = `${fs.toFixed(2)}px`;
+    // 字宽不是严格线性的，量一次补正，避免还差几像素
+    range.selectNodeContents(el);
+    tw = range.getBoundingClientRect().width;
+    if (tw > avail) {
+      el.style.fontSize = `${Math.max(8, fs * avail / tw).toFixed(2)}px`;
+    }
+  });
+}
+
+/* 网格尺寸一变就重量名字（首次渲染时布局还没定，量早了会误缩字号）。
+   ResizeObserver 在布局完成后回调，正好解决这个问题；窗口缩放也一并覆盖。 */
+function fzWatchGrid() {
+  const grid = document.querySelector("#fzBoxes .fz-grid");
+  if (!grid) return;
+  if (fzWatchGrid.grid === grid && fzWatchGrid.ro) return;
+  if (fzWatchGrid.ro) fzWatchGrid.ro.disconnect();
+  fzWatchGrid.grid = grid;
+  fzWatchGrid.ro = new ResizeObserver(() => fzFitCellNames());
+  fzWatchGrid.ro.observe(grid);
 }
 
 /* ------------------------------------------------ 批量冻存 / 复苏 */

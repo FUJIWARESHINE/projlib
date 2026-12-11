@@ -2855,7 +2855,8 @@ html[data-theme="dark"] [data-fzc="indigo"] { --fzc: #a99bff; --fzc-bg: rgba(140
 .fz-cell {
   position: relative;
   aspect-ratio: 1 / 1;
-  min-height: 34px;
+  /* 34px 的时候名字条会压到左上角编号上，抬到 40 刚好能上下分开 */
+  min-height: 40px;
   padding: 4px 6px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -2899,13 +2900,20 @@ html[data-theme="dark"] [data-fzc="indigo"] { --fzc: #a99bff; --fzc-bg: rgba(140
    · 按 nth-child 错峰，避免 81 格同时闪成一片 */
 .fz-cell-name {
   position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  width: max-content;
+  /* ⚠️ 必须 left:0/right:0 + margin auto 居中：原来是 left:50%，
+     绝对定位元素的可 shrink-to-fit 宽度只剩格子的一半，
+     max-width 永远轮不到生效，名字超过半格就被省略号截掉了 */
+  left: 0;
+  right: 0;
+  /* 贴格子下沿：原来居中，窗口一窄格子矮下去，名字就贴到左上角的编号上，
+     两个挤在一起（2026-12-11 用户反馈） */
+  top: auto;
+  bottom: 4px;
+  margin-inline: auto;
+  width: fit-content;
   max-width: calc(100% - 8px);
   display: block;
-  padding: 2px 7px;
+  padding: 1px 6px;
   border-radius: 999px;
   background-color: var(--green);
   background-image: linear-gradient(115deg,
@@ -2918,7 +2926,7 @@ html[data-theme="dark"] [data-fzc="indigo"] { --fzc: #a99bff; --fzc-bg: rgba(140
   text-shadow: 0 0 3px rgba(0, 0, 0, .34);
   font-size: 12px;
   font-weight: 500;
-  line-height: 1.4;
+  line-height: 1.35;
   text-align: center;
   overflow: hidden;
   white-space: nowrap;
@@ -3280,7 +3288,8 @@ html[data-theme="dark"] .fz-fold {
 }
 
 @media (max-width: 900px) {
-  .fz-acc > .fz-box { min-width: 420px; }
+  /* 9 列 × 最小 40px 的格子 + 间距 + 卡片内边距 ≈ 448，低于这个网格会溢出 */
+  .fz-acc > .fz-box { min-width: 460px; }
 }
 
 @media (max-width: 640px) {
@@ -3288,7 +3297,8 @@ html[data-theme="dark"] .fz-fold {
   .fz-grid { gap: 4px; }
   /* 窄屏下竖条挤不下，卡片让出宽度优先给网格 */
   .fz-acc { gap: 6px; }
-  .fz-acc > .fz-box { min-width: 300px; }
+  /* 9 列 × 最小 40px + 间距/内边距 ≈ 432，卡片再窄网格就要溢出来了 */
+  .fz-acc > .fz-box { min-width: 440px; }
   .fz-fold { flex-basis: 46px; min-width: 26px; padding: 12px 2px 10px; }
   .fz-fold-name { font-size: 12px; }
 }
