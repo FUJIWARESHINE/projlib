@@ -2959,13 +2959,8 @@ html[data-theme="dark"] .fz-cell-name {
   0%        { left: -45%; }
   58%, 100% { left: 112%; }
 }
-/* 错峰：四种相位，整片网格看起来是零星地闪，而不是齐刷刷地跳 */
-.fz-cell:nth-child(4n)   .fz-cell-name,
-.fz-cell:nth-child(4n)   .fz-cell-name::after { animation-delay: -1.15s; }
-.fz-cell:nth-child(4n+1) .fz-cell-name,
-.fz-cell:nth-child(4n+1) .fz-cell-name::after { animation-delay: -2.3s; }
-.fz-cell:nth-child(4n+2) .fz-cell-name,
-.fz-cell:nth-child(4n+2) .fz-cell-name::after { animation-delay: -3.45s; }
+/* 全部同步：不设错峰延时，所有名字条同一时刻开始流光。
+   （2026-12-11 用户要求：原来按 nth-child 分了 4 个相位错开，看着一片一片地闪，很割裂） */
 
 @media (prefers-reduced-motion: reduce) {
   .fz-cell-name,
