@@ -193,14 +193,14 @@ function fzRender() {
 
 /* 切换盒子：被点的那一条「抽出来，放到最前面」。
    —— 只动这一张卡片，其余折叠条原地不动（2026-12-11 用户要求）。
-   做法是 FLIP：先量下被点那条的矩形，重绘后把新卡用 transform 摆回那个位置
-   （translateX + scaleX，竖向尺寸本来就一样），再动画回自己的位置。
-   中间先「抬起」一下（-14px + 影子变深），看着就是被从卡堆里抽出来放上去。 */
+   做法是 FLIP：先量下被点元素的矩形，重绘后把新卡用 transform 摆回那个位置、
+   再用 clip-path 只露一条宽，然后整体归位 + 揭示到全宽。
+   ⚠️ 点顶部 tab 也要走这条，否则「点上面的盒子名」还是只会闪一下（用户反馈）。 */
 function fzSwitch(id, fromEl) {
   if (!id) return;
   const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const fromRect = (!reduce && fromEl) ? fromEl.getBoundingClientRect() : null;
   const isFold = !!(fromEl && fromEl.classList.contains("fz-fold"));
-  const fromRect = (isFold && !reduce) ? fromEl.getBoundingClientRect() : null;
 
   FZ.active = id;
   FZ.sel = new Set();
@@ -210,8 +210,7 @@ function fzSwitch(id, fromEl) {
   if (!card) return;
 
   if (!fromRect) {
-    // 从顶部 tab 切、或用户禁用了动效：只做淡入
-    if (reduce) return;
+    if (reduce) return;               // 关掉动效的账号：直接换，不做任何过渡
     card.classList.add("fz-card-rise");
     setTimeout(() => card.classList.remove("fz-card-rise"), 480);
     return;
@@ -219,16 +218,20 @@ function fzSwitch(id, fromEl) {
 
   const to = card.getBoundingClientRect();
   if (!to.width || !fromRect.width) return;
-  // 让卡片的左边缘先和被点那条折叠条的左边缘对齐，再「从右往左抽出来」：
+  // 让卡片的左边缘先和被点元素对齐，再「从右往左抽出来」：
   // 只翻译 + clip-path 揭示，不做 scaleX（缩放会把格子压成一堆竖条纹，很脏）。
   // 先露出来的是卡片的左边那一截（盒子标题），再一点点展开。
   const dx = Math.round(fromRect.left - to.left);
-  const clip0 = Math.max(0, Math.round(to.width - fromRect.width));
+  const clip0 = Math.max(0, Math.round(to.width - Math.min(fromRect.width, to.width)));
+  // 抬起幅度：折叠条从卡堆里抽，抬得明显些；顶部 tab 只是原地展开，抬一点点就够
+  const lift = isFold ? 18 : 8;
   card.style.zIndex = "50";           // 抽出来的那张要压住整叠
   const anim = card.animate([
-    { transform: `translate(${dx}px, -2px)`, clipPath: `inset(0 ${clip0}px 0 0)`, opacity: .35 },
-    { transform: `translate(${dx}px, -18px)`, clipPath: `inset(0 ${clip0}px 0 0)`, opacity: 1, offset: .26 },
-    { transform: `translate(${Math.round(dx * .45)}px, -10px)`,
+    { transform: `translate(${dx}px, ${isFold ? -2 : 0}px)`,
+      clipPath: `inset(0 ${clip0}px 0 0)`, opacity: .35 },
+    { transform: `translate(${dx}px, -${lift}px)`,
+      clipPath: `inset(0 ${clip0}px 0 0)`, opacity: 1, offset: .26 },
+    { transform: `translate(${Math.round(dx * .45)}px, -${Math.round(lift * .55)}px)`,
       clipPath: `inset(0 ${Math.round(clip0 * .45)}px 0 0)`, opacity: 1, offset: .68 },
     { transform: "translate(0px, 0px)", clipPath: "inset(0 0px 0 0)", opacity: 1 },
   ], { duration: 540, easing: "cubic-bezier(.33, 0, .25, 1)" });
