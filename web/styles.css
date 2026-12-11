@@ -2652,8 +2652,9 @@ td.bk-ops { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; }
    · 格位只有两态：空闲（默认）/ 在库（.is-on，绿描边 + 绿编号 + 荧光标签）
    · 全部颜色走设计令牌，明暗主题自动跟随
    ========================================================================= */
-/* 页面宽度收窄：网格一行 9 格约 620px，卡片再宽就只剩大片空白 */
-.fz-page { max-width: 720px; }
+/* 页面铺满可用宽度（2026-12-11：原来收窄到 720px，右边一半全空着，
+   也不会跟着窗口变；现在跟主体内容一样吃满，网格列宽自适应 */
+.fz-page { width: 100%; }
 
 .fz-bar {
   display: flex;
@@ -2785,7 +2786,7 @@ html[data-theme="dark"] .fz-selbar-n b { color: var(--primary); }
 /* 默认色（没有 data-fzc 时兜底）。
    ⚠️ 这条必须写在 [data-fzc="…"] 之前：属性选择器和类选择器特异性相同（0,1,0），
       同分时**后写的赢**。写在后面会把所有盒子的专属色全压成 primary。 */
-.fz-box, .fz-tab, .fz-mini { --fzc: var(--primary); --fzc-bg: var(--primary-light); }
+.fz-box, .fz-tab, .fz-fold { --fzc: var(--primary); --fzc-bg: var(--primary-light); }
 
 /* ------------------------------------------------ 盒子专属色
    每个盒子在建盒时随机分到一个色，存进库里固定下来（刷新页面不会变颜色）。
@@ -2838,7 +2839,8 @@ html[data-theme="dark"] [data-fzc="indigo"] { --fzc: #a99bff; --fzc-bg: rgba(140
 .fz-box-meta b { color: var(--text2); font-weight: 600; font-variant-numeric: tabular-nums; }
 .fz-box-acts { display: flex; gap: 8px; align-items: center; }
 
-/* 网格：列数由行内 --cols 决定；宽度封顶，格子保持正方形。
+/* 网格：列数由行内 --cols 决定；格子尺寸保持不变（边长封顶 64px、正方形），
+   整块网格在卡片里居中。卡片本身吃满窗口宽度，但盒子还是原来那个盒子。
    user-select:none —— 拖动框选时别把格位编号当文字选上。 */
 .fz-grid {
   display: grid;
@@ -2985,17 +2987,17 @@ html[data-theme="dark"] .fz-cell.is-sel {
 .fz-cell.is-sel .fz-no { color: var(--primary); }
 html[data-theme="dark"] .fz-cell.is-sel { background: rgba(10, 124, 255, .18); }
 
-/* ------------------------------------------------ 叠层卡片
-   盒子多了以后，选中的那张完整展开在最上面，其余叠在下面只露一条标题；
-   点标题条就能把它换上来。负 margin + 递减 z-index 造出「一叠纸」的层次。 */
+/* ------------------------------------------------ 横向手风琴
+   展开的那一盒是一张大卡，其余盒子折成竖条并排在它右边，整行铺满宽度；
+   点任意一条竖条，它就横向展开成最前面的卡片（宽度过渡在 JS 里做）。
+   （2026-12-11：原来是竖着叠在卡片下面、还带横向滚动条，盒子一多就全堆到页面底部） */
 .fz-tabs {
   display: flex;
   align-items: center;
   gap: 8px;
+  row-gap: 8px;
+  flex-wrap: wrap;          /* 一行放不下就起第二行，不再横向滚动 */
   margin-bottom: 12px;
-  overflow-x: auto;
-  padding-bottom: 4px;
-  scrollbar-width: thin;
 }
 .fz-tabs-label {
   flex: 0 0 auto;
@@ -3039,46 +3041,119 @@ html[data-theme="dark"] .fz-cell.is-sel { background: rgba(10, 124, 255, .18); }
 .fz-tab-n { font-size: 11.5px; color: var(--text3); font-variant-numeric: tabular-nums; }
 .fz-tab.active .fz-tab-n { color: inherit; opacity: .75; }
 
-.fz-stack { display: flex; flex-direction: column; }
-.fz-stack > .fz-box {
-  position: relative;
-  z-index: 20;
-  margin-bottom: 0;
-  border-radius: var(--radius) var(--radius) 18px 18px;
-}
-.fz-mini {
-  position: relative;
+/* 一行「压上去」的折叠（＝原来那叠竖向的纸，横过来放）：
+   最左边是完全展开的 A 盒子，B 压在 A 后面、只露出自己右侧一条，
+   C 再压在 B 后面…… 每条都用负 margin 钻到前一张底下，
+   z-index 从左往右递减 —— 看着就是一叠被压住的卡片。
+   宽度仍是 flex 均分剩余空间，窗口一变它们跟着变（折叠部分也随动）。 */
+.fz-acc {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: stretch;
   width: 100%;
-  margin-top: -12px;
-  padding: 17px 20px 11px;
+}
+.fz-acc > .fz-box {
+  position: relative;
+  z-index: 40;
+  flex: 1 1 660px;
+  /* ⚠️ 必须给下限：盒子一多，flex 会按 basis 比例把整张卡一起压扁，
+     压到 300 多像素时 9 列网格就挤成一条一条了。定了下限，压缩只落在折叠条上。 */
+  min-width: 560px;
+  /* 右边被第一张折叠条压住，所以只有左边两个角是圆的 */
+  border-radius: var(--radius) 0 0 var(--radius);
+  box-shadow: 12px 0 22px -16px rgba(16, 24, 40, .5);
+}
+/* 只有一个盒子时没有折叠条压着，右边也要圆回来 */
+.fz-acc > .fz-box:only-child {
+  border-radius: var(--radius);
+  box-shadow: none;
+}
+
+.fz-fold {
+  position: relative;
+  flex: 1 1 60px;
+  min-width: 46px;
+  margin-left: -14px;              /* 钻到前一张底下，只露右边一条 */
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;           /* 内容全贴着露出来的那条右边 */
+  gap: 10px;
+  padding: 16px 16px 14px 4px;
   border: 1px solid var(--glass-brd);
-  border-top-color: rgba(16, 24, 40, .06);
-  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  border-left: none;
+  border-radius: 0 var(--radius) var(--radius) 0;
   background: var(--card);
   backdrop-filter: blur(var(--blur)) saturate(160%);
   -webkit-backdrop-filter: blur(var(--blur)) saturate(160%);
-  box-shadow: inset 3px 0 0 var(--fzc),
-              0 -8px 18px -14px rgba(16, 24, 40, .5);
+  /* 影子往右打：落在一张压一张的那张上，层次才出得来 */
+  box-shadow: 12px 0 22px -16px rgba(16, 24, 40, .5);
   font-family: inherit;
-  text-align: left;
   cursor: pointer;
-  transition: transform .18s var(--ease), background .18s var(--ease);
+  overflow: hidden;
+  transition: background .18s var(--ease), box-shadow .18s var(--ease);
 }
-.fz-mini:hover { transform: translateY(-2px); }
-.fz-mini:active { transform: translateY(0) scale(.995); }
-.fz-mini-name { font-size: 13.5px; font-weight: 500; color: var(--text); }
-.fz-mini-meta { font-size: 12px; color: var(--text3); }
-.fz-mini-meta b { color: var(--text2); font-weight: 600; font-variant-numeric: tabular-nums; }
-.fz-mini-hint { margin-left: auto; font-size: 12px; color: var(--primary); opacity: .85; }
-html[data-theme="dark"] .fz-mini {
+/* 露出来的那条右边缘上画一道盒子色，跟左边的卡片对得上号 */
+.fz-fold::before {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: linear-gradient(180deg, var(--fzc) 0%, var(--fzc) 26%, transparent 78%);
+  pointer-events: none;
+}
+.fz-fold:hover { background: var(--fzc-bg); }
+.fz-fold-name {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  margin: auto 0;                  /* 上下 auto → 名字在「圆点」和「占用数」之间居中 */
+  writing-mode: vertical-rl;
+  /* ⚠️ 必须给 upright：竖排时默认 (mixed) 会把数字和拉丁字母整段转 90° 躺着，
+     像「液氮罐 1 号 · A 架」里的 1 和 A 就成了歪的，看着很难受 */
+  text-orientation: upright;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: .5px;
+  color: var(--text2);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.fz-fold:hover .fz-fold-name { color: var(--fzc); }
+.fz-fold-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--fzc);
+  box-shadow: 0 0 0 3px var(--fzc-bg);
+}
+.fz-fold-meta {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--text3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+html[data-theme="dark"] .fz-acc > .fz-box,
+html[data-theme="dark"] .fz-fold {
   border-color: rgba(255, 255, 255, .09);
-  border-top-color: rgba(255, 255, 255, .04);
-  /* ⚠️ 这条会覆盖上面 .fz-mini 的整体 box-shadow，左侧色条必须一起写回来 */
-  box-shadow: inset 3px 0 0 var(--fzc),
-              0 -8px 18px -14px rgba(0, 0, 0, .8);
+  box-shadow: 12px 0 22px -16px rgba(0, 0, 0, .9);
+}
+
+/* 切换动画：没拿到起始宽度时（比如键盘操作）退化成这个纯 CSS 的展开 */
+.fz-card-rise { animation: fzCardRise .5s cubic-bezier(.22, 1, .36, 1) both; }
+@keyframes fzCardRise {
+  from { opacity: 0; transform: translateY(10px) scale(.99); }
+  to   { opacity: 1; transform: none; }
+}
+.fz-fold-in { animation: fzFoldIn .34s cubic-bezier(.22, 1, .36, 1) both; }
+@keyframes fzFoldIn {
+  from { opacity: 0; transform: translateX(10px); }
+  to   { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fz-card-rise, .fz-fold-in { animation: none; }
 }
 
 /* ------------------------------------------------ 单格弹窗 */
@@ -3205,7 +3280,16 @@ html[data-theme="dark"] .fz-mini {
   background: var(--amber-bg);
 }
 
+@media (max-width: 900px) {
+  .fz-acc > .fz-box { min-width: 420px; }
+}
+
 @media (max-width: 640px) {
   .fz-row2 { grid-template-columns: 1fr; }
-  .fz-grid { max-width: 100%; gap: 4px; }
+  .fz-grid { gap: 4px; }
+  /* 窄屏下竖条挤不下，卡片让出宽度优先给网格 */
+  .fz-acc { gap: 6px; }
+  .fz-acc > .fz-box { min-width: 300px; }
+  .fz-fold { flex-basis: 46px; min-width: 26px; padding: 12px 2px 10px; }
+  .fz-fold-name { font-size: 12px; }
 }

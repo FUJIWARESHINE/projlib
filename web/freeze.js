@@ -158,20 +158,17 @@ function fzRender() {
     </div>` : "";
 
   wrap.innerHTML = tabs + `
-    <div class="fz-stack">
+    <div class="fz-acc">
       ${fzActiveCardHtml(active)}
-      ${others.map((b, i) => fzMiniHtml(b, i)).join("")}
+      ${others.map(fzFoldHtml).join("")}
     </div>`;
 
   $$("[data-tab]", wrap).forEach((el) => el.addEventListener("click", () => {
-    FZ.active = Number(el.dataset.tab);
-    FZ.sel = new Set();
-    fzRender();
+    if (Number(el.dataset.tab) === FZ.active) return;
+    fzSwitch(Number(el.dataset.tab), el);
   }));
   $$("[data-open]", wrap).forEach((el) => el.addEventListener("click", () => {
-    FZ.active = Number(el.dataset.open);
-    FZ.sel = new Set();
-    fzRender();
+    fzSwitch(Number(el.dataset.open), el);
   }));
   $$("[data-rename]", wrap).forEach((el) => {
     const b = FZ.boxes.find((x) => x.id === Number(el.dataset.rename));
@@ -184,6 +181,72 @@ function fzRender() {
 
   fzBindGrid(active);
   fzPaintSel();
+}
+
+/* 切换盒子：被点的那一条「抽出来」变成最前面的大卡。
+   —— 之前点完整块重绘，宽度瞬间跳变，用户根本看不出换了没换。
+   现在：重绘后先把新卡摆到被点那一条的位置上（同样的左边距、同样的宽度），
+   再让它过渡回自己的位置和宽度，视觉上就是那条折叠条被抽出来铺开，
+   其它条一起往右让位。 */
+function fzSwitch(id, fromEl) {
+  if (!id) return;
+  const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const fromRect = (fromEl && !reduce) ? fromEl.getBoundingClientRect() : null;
+  const fromW = fromRect ? fromRect.width : 0;
+  FZ.active = id;
+  FZ.sel = new Set();
+  fzRender();
+
+  const card = document.querySelector("#fzBoxes .fz-box");
+  if (!card) return;
+
+  if (!fromW) {
+    card.classList.add("fz-card-rise");
+    setTimeout(() => card.classList.remove("fz-card-rise"), 560);
+  } else {
+    const to = card.getBoundingClientRect();
+    const target = to.width;
+    if (Math.abs(target - fromW) > 2) {
+      const settle = () => {
+        card.style.transition = "none";
+        card.style.flex = "";
+        card.style.width = "";
+        card.style.minWidth = "";
+        card.style.overflow = "";
+        void card.offsetWidth;          // 清完再放掉 transition:none，避免复位时补一段动画
+        card.style.transition = "";
+      };
+      card.style.transition = "none";
+      card.style.flex = "0 0 auto";
+      // ⚠️ 必须同时抹掉 min-width（那是防挤压用的 560px 下限），
+      //    否则宽度被它顶住，动画只能从 560 跑到 752，几乎看不出展开。
+      card.style.minWidth = "0";
+      card.style.width = `${fromW}px`;
+      card.style.overflow = "hidden";   // 窄的时候网格会缩成一团，裁掉别露出来
+      void card.offsetWidth;            // 强制回流：起点必须先落地
+      requestAnimationFrame(() => {
+        card.style.transition = "width .48s cubic-bezier(.33, 0, .25, 1)";
+        card.style.width = `${target}px`;
+        // ⚠️ 只认 width 的结束：中途别的属性也会触发 transitionend，
+        //    不筛一下会把动画提前打断（表现就是「弹一下就没了」）
+        card.addEventListener("transitionend", (e) => {
+          if (e.propertyName === "width") settle();
+        });
+        setTimeout(settle, 640);        // 兜底：动画被中断时也能复位
+      });
+    }
+  }
+
+  // 剩下的折叠条错峰浮入，配合上面展开，一眼能看出「换了一批」
+  $$("#fzBoxes .fz-fold").forEach((el, i) => {
+    if (reduce) return;
+    el.style.animationDelay = `${i * 45}ms`;
+    el.classList.add("fz-fold-in");
+    setTimeout(() => {
+      el.classList.remove("fz-fold-in");
+      el.style.animationDelay = "";
+    }, 460 + i * 45);
+  });
 }
 
 /* 展开的那张：完整网格 */
@@ -224,14 +287,17 @@ function fzActiveCardHtml(box) {
     </div>`;
 }
 
-/* 叠在下面的薄条：只露标题，点一下换上来 */
-function fzMiniHtml(box, i) {
+/* 折叠着的盒子：竖着的一条，跟展开的卡片并排（横向手风琴）。
+   点它 → 它横向展开成最前面那张大卡，原来那张缩成一条。
+   （2026-12-11：原来是把其余盒子一条条横铺在卡片下面，盒子一多就全堆到页面底部；
+     现在并排放在右边，整行铺满宽度。名字竖排，去掉「点开」两个字。） */
+function fzFoldHtml(box, i) {
   return `
-    <button class="fz-mini" data-open="${box.id}" data-fzc="${esc(box.color || "blue")}"
-      style="z-index:${12 - i}">
-      <span class="fz-mini-name">${esc(box.name)}</span>
-      <span class="fz-mini-meta">已占用 <b>${box.used}</b> · 空闲 <b>${box.free}</b></span>
-      <span class="fz-mini-hint">点开</span>
+    <button class="fz-fold" data-open="${box.id}" data-fzc="${esc(box.color || "blue")}"
+      style="z-index:${20 - i}" title="展开 ${esc(box.name)}">
+      <span class="fz-fold-dot" aria-hidden="true"></span>
+      <span class="fz-fold-name">${esc(box.name)}</span>
+      <span class="fz-fold-meta">${box.used}/${box.total}</span>
     </button>`;
 }
 
