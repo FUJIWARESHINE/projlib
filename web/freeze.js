@@ -165,10 +165,10 @@ function fzRender() {
 
   $$("[data-tab]", wrap).forEach((el) => el.addEventListener("click", () => {
     if (Number(el.dataset.tab) === FZ.active) return;
-    fzSwitch(Number(el.dataset.tab), el);
+    fzSwitch(Number(el.dataset.tab));
   }));
   $$("[data-open]", wrap).forEach((el) => el.addEventListener("click", () => {
-    fzSwitch(Number(el.dataset.open), el);
+    fzSwitch(Number(el.dataset.open));
   }));
   $$("[data-rename]", wrap).forEach((el) => {
     const b = FZ.boxes.find((x) => x.id === Number(el.dataset.rename));
@@ -183,70 +183,22 @@ function fzRender() {
   fzPaintSel();
 }
 
-/* 切换盒子：被点的那一条「抽出来」变成最前面的大卡。
-   —— 之前点完整块重绘，宽度瞬间跳变，用户根本看不出换了没换。
-   现在：重绘后先把新卡摆到被点那一条的位置上（同样的左边距、同样的宽度），
-   再让它过渡回自己的位置和宽度，视觉上就是那条折叠条被抽出来铺开，
-   其它条一起往右让位。 */
-function fzSwitch(id, fromEl) {
+/* 切换盒子：**只让被选中这一张动**，其余折叠条原地不动。
+   （2026-12-11 再改：之前做的是整行宽度过渡，所有折叠条跟着一起抽动，看着很晃。
+     现在布局一次性落位，只有新卡片自己从右侧滑一点 + 淡入就位，
+     其它条一动不动 —— 换没换一眼能看出来，又不晃眼。） */
+function fzSwitch(id) {
   if (!id) return;
-  const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  const fromRect = (fromEl && !reduce) ? fromEl.getBoundingClientRect() : null;
-  const fromW = fromRect ? fromRect.width : 0;
   FZ.active = id;
   FZ.sel = new Set();
   fzRender();
 
+  const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  if (reduce) return;
   const card = document.querySelector("#fzBoxes .fz-box");
   if (!card) return;
-
-  if (!fromW) {
-    card.classList.add("fz-card-rise");
-    setTimeout(() => card.classList.remove("fz-card-rise"), 560);
-  } else {
-    const to = card.getBoundingClientRect();
-    const target = to.width;
-    if (Math.abs(target - fromW) > 2) {
-      const settle = () => {
-        card.style.transition = "none";
-        card.style.flex = "";
-        card.style.width = "";
-        card.style.minWidth = "";
-        card.style.overflow = "";
-        void card.offsetWidth;          // 清完再放掉 transition:none，避免复位时补一段动画
-        card.style.transition = "";
-      };
-      card.style.transition = "none";
-      card.style.flex = "0 0 auto";
-      // ⚠️ 必须同时抹掉 min-width（那是防挤压用的 560px 下限），
-      //    否则宽度被它顶住，动画只能从 560 跑到 752，几乎看不出展开。
-      card.style.minWidth = "0";
-      card.style.width = `${fromW}px`;
-      card.style.overflow = "hidden";   // 窄的时候网格会缩成一团，裁掉别露出来
-      void card.offsetWidth;            // 强制回流：起点必须先落地
-      requestAnimationFrame(() => {
-        card.style.transition = "width .48s cubic-bezier(.33, 0, .25, 1)";
-        card.style.width = `${target}px`;
-        // ⚠️ 只认 width 的结束：中途别的属性也会触发 transitionend，
-        //    不筛一下会把动画提前打断（表现就是「弹一下就没了」）
-        card.addEventListener("transitionend", (e) => {
-          if (e.propertyName === "width") settle();
-        });
-        setTimeout(settle, 640);        // 兜底：动画被中断时也能复位
-      });
-    }
-  }
-
-  // 剩下的折叠条错峰浮入，配合上面展开，一眼能看出「换了一批」
-  $$("#fzBoxes .fz-fold").forEach((el, i) => {
-    if (reduce) return;
-    el.style.animationDelay = `${i * 45}ms`;
-    el.classList.add("fz-fold-in");
-    setTimeout(() => {
-      el.classList.remove("fz-fold-in");
-      el.style.animationDelay = "";
-    }, 460 + i * 45);
-  });
+  card.classList.add("fz-card-rise");
+  setTimeout(() => card.classList.remove("fz-card-rise"), 480);
 }
 
 /* 展开的那张：完整网格 */

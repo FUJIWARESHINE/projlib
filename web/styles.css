@@ -3058,6 +3058,9 @@ html[data-theme="dark"] .fz-cell.is-sel { background: rgba(10, 124, 255, .18); }
   /* ⚠️ 必须给下限：盒子一多，flex 会按 basis 比例把整张卡一起压扁，
      压到 300 多像素时 9 列网格就挤成一条一条了。定了下限，压缩只落在折叠条上。 */
   min-width: 560px;
+  /* ⚠️ .card 自带 margin-bottom:16px，不抹掉的话这张卡比旁边的折叠条矮 16px，
+     底边永远对不齐 */
+  margin-bottom: 0;
   /* 右边被第一张折叠条压住，所以只有左边两个角是圆的 */
   border-radius: var(--radius) 0 0 var(--radius);
   box-shadow: 12px 0 22px -16px rgba(16, 24, 40, .5);
@@ -3141,19 +3144,15 @@ html[data-theme="dark"] .fz-fold {
   box-shadow: 12px 0 22px -16px rgba(0, 0, 0, .9);
 }
 
-/* 切换动画：没拿到起始宽度时（比如键盘操作）退化成这个纯 CSS 的展开 */
-.fz-card-rise { animation: fzCardRise .5s cubic-bezier(.22, 1, .36, 1) both; }
+/* 切换时**只有新卡片自己动**：从右侧滑一点 + 淡入就位，其余折叠条一动不动。
+   （别做成整行宽度过渡 —— 那会让所有折叠条一起抽动，看着很晃） */
+.fz-card-rise { animation: fzCardRise .32s cubic-bezier(.22, 1, .36, 1) both; }
 @keyframes fzCardRise {
-  from { opacity: 0; transform: translateY(10px) scale(.99); }
-  to   { opacity: 1; transform: none; }
-}
-.fz-fold-in { animation: fzFoldIn .34s cubic-bezier(.22, 1, .36, 1) both; }
-@keyframes fzFoldIn {
-  from { opacity: 0; transform: translateX(10px); }
+  from { opacity: 0; transform: translateX(24px); }
   to   { opacity: 1; transform: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .fz-card-rise, .fz-fold-in { animation: none; }
+  .fz-card-rise { animation: none; }
 }
 
 /* ------------------------------------------------ 单格弹窗 */
