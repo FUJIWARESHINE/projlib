@@ -274,8 +274,9 @@ CREATE INDEX IF NOT EXISTS ix_audits_status ON project_audits(status, id);
 -- 一个冻存盒 = 一张卡片 = 一组 n_rows × n_cols 的格位（默认 9×9 = 81 格）。
 CREATE TABLE IF NOT EXISTS freeze_boxes(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL DEFAULT 'cell',  -- cell=细胞冻存 / ab=抗体库（2026-12-14 共用同一套表）
   name TEXT NOT NULL DEFAULT '',      -- 盒子名（盒子 1 / 盒子 2 …）
-  tank TEXT DEFAULT '',               -- 液氮罐（可选，后续细化）
+  tank TEXT DEFAULT '',               -- 液氮罐 / 冰箱层位（可选，后续细化）
   color TEXT DEFAULT '',              -- 盒子专属色 key（blue/green/cyan/purple/amber/rose/indigo）
   n_rows INTEGER NOT NULL DEFAULT 9,  -- ⚠️ 列名不能叫 rows（窗口函数关键字）
   n_cols INTEGER NOT NULL DEFAULT 9,
@@ -292,8 +293,9 @@ CREATE TABLE IF NOT EXISTS freeze_slots(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   box_id INTEGER NOT NULL,
   slot_no INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT '',    -- ''=空闲 / stored=有管在库（取出后即回空闲，历史看流水）
-  cell_name TEXT DEFAULT '',          -- 当前存放的细胞系（冗余，网格上直接显示）
+  status TEXT NOT NULL DEFAULT '',    -- ''=空闲 / stored=在库（取出后即回空闲，历史看流水）
+  cell_name TEXT DEFAULT '',          -- 当前存放的细胞系 / 抗体名（冗余，网格上直接显示）
+  remaining REAL NOT NULL DEFAULT 0,  -- 抗体库：剩余体积 μl（每次按流水重算；细胞冻存恒为 0）
   updated_at TEXT,
   UNIQUE(box_id, slot_no)
 );
@@ -305,11 +307,14 @@ CREATE TABLE IF NOT EXISTS freeze_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   box_id INTEGER NOT NULL,
   slot_no INTEGER NOT NULL,
-  action TEXT NOT NULL,               -- freeze 冻存 / thaw 复苏（take、discard 已停用，仅历史数据可能出现）
+  action TEXT NOT NULL,               -- 细胞冻存：freeze/thaw；抗体库：in 入库 / out 取用
   cell_name TEXT DEFAULT '',
-  passage TEXT DEFAULT '',            -- 代次
-  source TEXT DEFAULT '',             -- 来源 human/rat/mouse/rabbit（人源/大鼠源/小鼠源/兔源）
+  passage TEXT DEFAULT '',            -- 代次（抗体库作「批号」）
+  source TEXT DEFAULT '',             -- 细胞：人源/大鼠源/小鼠源/兔源；抗体：宿主种属 goat/rabbit/mouse/rat/human
+  react_species TEXT DEFAULT '',      -- 抗体库：反应种属，逗号分隔的 key（rabbit,mouse,…）
+  applications TEXT DEFAULT '',       -- 抗体库：应用，逗号分隔的 key（ihc,flow,wb,icc_if）
   tubes INTEGER DEFAULT 1,            -- 旧字段：一格一次就是 1 管，已不再写入/显示，保留兼容老数据
+  volume REAL NOT NULL DEFAULT 0,     -- 抗体库：本条体积 μl（方向由 action 决定，恒存正数）
   ev_date TEXT DEFAULT '',            -- 操作日期 YYYY-MM-DD
   viability TEXT DEFAULT '',          -- 活率（复苏时填）
   person TEXT DEFAULT '',             -- 操作人姓名
@@ -393,6 +398,11 @@ def _migrate(conn) -> None:
        相当于早就提交过了，回填成 created_at，免得界面上显示成「未提交」。
        draft 本来就还没提交，保持空值。
     ⑧ 补 projects.sales 列（2026-11-23 新增「销售」字段）。
+    ⑨ 补 freeze_events.source（细胞来源）。
+    ⑩ 补 freeze_boxes.color（盒子专属色）。
+    ⑪ 抗体库（2026-12-14）：freeze_boxes.kind / freeze_events.volume /
+       freeze_slots.remaining —— 细胞冻存与抗体库共用同一套表，靠 kind 区分。
+    ⑫ 抗体库补 react_species / applications（宿主种属之外的两个多选维度）。
     """
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)")}
     if "seq" not in cols:
@@ -465,6 +475,24 @@ def _migrate(conn) -> None:
             pick = random.choice(free)
             used.add(pick)
             conn.execute("UPDATE freeze_boxes SET color=? WHERE id=?", (pick, bid))
+
+    # ⑪ 抗体库（2026-12-14）：盒子加 kind，流水加 volume，格位缓存 remaining。
+    #    · 老库全部盒子 kind='cell' —— 默认值就是 cell，不用回填；
+    #    · freeze_slots.remaining 是**派生值**，每次走 _recalc_slot 重算，
+    #      这里只加列，老库全是 0（细胞冻存本来就不看体积）。
+    if bcols and "kind" not in bcols:
+        conn.execute("ALTER TABLE freeze_boxes ADD COLUMN kind TEXT NOT NULL DEFAULT 'cell'")
+    ecols = {r["name"] for r in conn.execute("PRAGMA table_info(freeze_events)")}
+    if ecols and "volume" not in ecols:
+        conn.execute("ALTER TABLE freeze_events ADD COLUMN volume REAL NOT NULL DEFAULT 0")
+    # ⑫ 抗体库补「反应种属 / 应用」（2026-12-14 用户指定）：逗号分隔的 key
+    if ecols and "react_species" not in ecols:
+        conn.execute("ALTER TABLE freeze_events ADD COLUMN react_species TEXT DEFAULT ''")
+    if ecols and "applications" not in ecols:
+        conn.execute("ALTER TABLE freeze_events ADD COLUMN applications TEXT DEFAULT ''")
+    scols = {r["name"] for r in conn.execute("PRAGMA table_info(freeze_slots)")}
+    if scols and "remaining" not in scols:
+        conn.execute("ALTER TABLE freeze_slots ADD COLUMN remaining REAL NOT NULL DEFAULT 0")
     if "created_at" in pcols:
         conn.execute(
             "UPDATE projects SET created_at = "
@@ -2375,20 +2403,53 @@ def has_auditor() -> bool:
             (ROLE_USER,)).fetchone())
 
 
-# ================================================================ 细胞冻存
+# ================================================================ 细胞冻存 / 抗体库
 # 模型约定：
 #   · 一个盒子 = n_rows × n_cols 个格位，建盒时一次性铺满，slot_no 从 1 起
-#   · 格位只有「有管在库(stored)」和「空闲('')」两种物理状态；
-#     复苏后格子立刻回空闲 —— 物理上这管确实离开了盒子
+#   · 格位只有「在库(stored)」和「空闲('')」两种物理状态
 #   · 流水是「存取记录」的唯一事实来源；**可以编辑和删除**（2026-12-10 用户要求），
 #     所以任何增 / 改 / 删之后都必须调 _recalc_slot 重算格位状态，
 #     否则会出现「流水里写着在库、格子上却是空的」这种对不上的情况
 #   · 动作只保留「冻存 / 复苏」（2026-12-10 晚删除 take 取用 / discard 废弃：
 #     实操里它们和复苏没有区分度，多两个选项只会让记账变慢）
+#
+# ★ 抗体库（2026-12-14）：**同一套表**，靠 freeze_boxes.kind 区分 ——
+#   cell = 细胞冻存（一格有管没管），ab = 抗体库（一格看剩余体积 μl）。
+#   · 动作完全分开：细胞 冻存/复苏；抗体 入库/取用（key 用 in/out，别复用 freeze/thaw，
+#     否则老流水的 take 停用逻辑会和取用撞车）
+#   · 抗体库的格位状态不只看「最新一条」，而是**按整格流水累计**：
+#     剩余 = Σ入库 − Σ取用，>0 才是在库；取到 0 自动回空闲。
+#   · 字段沿用冻存那套：passage 在抗体库界面叫「批号」，source 仍是宿主来源。
 FREEZE_ACTIONS = [
     ("freeze", "冻存"),
     ("thaw", "复苏"),
 ]
+AB_ACTIONS = [
+    ("in", "入库"),
+    ("out", "取用"),
+]
+# 两个库的元信息：接口 /api/freeze/boxes 会按 kind 下发一份，
+# 前端首屏另有自带的同口径文案（FZ_UI），加库时两边都要加，别只改一处。
+FREEZE_KINDS = {
+    "cell": {
+        "label": "细胞冻存",
+        "box_label": "冻存盒",
+        "item_label": "细胞",
+        "unit": "管",
+        "actions": FREEZE_ACTIONS,
+        "source_label": "细胞来源",
+        "passage_label": "代次",
+    },
+    "ab": {
+        "label": "抗体库",
+        "box_label": "抗体盒",
+        "item_label": "抗体",
+        "unit": "支",
+        "actions": AB_ACTIONS,
+        "source_label": "宿主种属",
+        "passage_label": "批号",
+    },
+}
 # 盒子专属色（2026-12-10 晚）。取值全部来自项目既有的语义色，所以明暗两套主题下
 # 自动有对应变深/变亮版本，不会跳出一个跟界面不搭的野色。
 # ⚠️ 这份列表同时被 _migrate 用来给老盒子回填随机色，别改成 dict 结构。
@@ -2397,10 +2458,14 @@ FREEZE_BOX_COLORS = ["blue", "green", "cyan", "purple", "amber", "rose", "indigo
 # 删掉标签会让那些老记录在界面上只剩裸 key（take），没法读也不方便改正。
 FREEZE_ACTION_LABEL = dict(FREEZE_ACTIONS)
 FREEZE_ACTION_LABEL.update({"take": "取用（已停用）", "discard": "废弃（已停用）"})
+FREEZE_ACTION_LABEL.update(dict(AB_ACTIONS))
 FREEZE_STATUS_LABEL = {"stored": "在库", "": "空闲"}
 # 动作 → 处理完之后该格的状态。同时也是「合法动作」白名单：
 # 不在表里的（含旧的 take / discard）一律拒绝新建 / 改名成该动作。
+# ⚠️ 抗体库的 stored 只是「登记了一下」，最终状态由剩余体积决定（见 _recalc_slot）。
 _FREEZE_AFTER = {"freeze": "stored", "thaw": ""}
+_AB_AFTER = {"in": "stored", "out": "stored"}
+_AFTER_BY_KIND = {"cell": _FREEZE_AFTER, "ab": _AB_AFTER}
 # 细胞来源（2026-12-10 取代「管数」：一格一次就是 1 管，管数没有意义）
 FREEZE_SOURCES = [
     ("human", "人源"),
@@ -2409,8 +2474,79 @@ FREEZE_SOURCES = [
     ("rabbit", "兔源"),
 ]
 FREEZE_SOURCE_LABEL = dict(FREEZE_SOURCES)
+
+# ---------------- 抗体库的选项（2026-12-14 用户指定，用英文原词） ----------------
+# 宿主种属：抗体是在哪种动物里制备的（Goat 是新增的，细胞库不用）
+AB_HOSTS = [
+    ("goat", "Goat"),
+    ("rabbit", "Rabbit"),
+    ("mouse", "Mouse"),
+    ("rat", "Rat"),
+    ("human", "Human"),
+]
+AB_HOST_LABEL = dict(AB_HOSTS)
+# 反应种属：这支抗体能识别哪些种属的抗原（没有 Goat）
+AB_REACT_SPECIES = [
+    ("rabbit", "Rabbit"),
+    ("mouse", "Mouse"),
+    ("rat", "Rat"),
+    ("human", "Human"),
+]
+AB_REACT_LABEL = dict(AB_REACT_SPECIES)
+# 应用：可多选，写库存成逗号分隔的 key
+AB_APPLICATIONS = [
+    ("ihc", "IHC"),
+    ("flow", "Flow Cyt"),
+    ("wb", "WB"),
+    ("icc_if", "ICC/IF"),
+]
+AB_APP_LABEL = dict(AB_APPLICATIONS)
+
+# 每种库的「来源」选项与标签表：细胞是中文来源，抗体是宿主种属
+SOURCES_BY_KIND = {"cell": FREEZE_SOURCES, "ab": AB_HOSTS}
+SOURCE_LABEL_BY_KIND = {"cell": FREEZE_SOURCE_LABEL, "ab": AB_HOST_LABEL}
 # 盒子的行列上限：防止误填 999×999 把库撑爆（99 格是常规规格，多留一档）
 FREEZE_MAX_SIDE = 30
+
+
+def freeze_kind(kind) -> str:
+    """库种类归一化：空值按细胞冻存处理（老接口不带 kind 时行为不变）。"""
+    k = str(kind or "").strip() or "cell"
+    if k not in FREEZE_KINDS:
+        raise ValueError("库类型不合法")
+    return k
+
+
+def _kind_actions(kind: str) -> dict:
+    return _AFTER_BY_KIND[freeze_kind(kind)]
+
+
+def _norm_volume(value) -> float:
+    """抗体体积：空值 = 0，非数字 / 负数一律拒绝，最多两位小数。
+
+    允许用户直接粘「100μl」「100 ul」，省得因为单位被卡住。
+    """
+    if value is None:
+        return 0.0
+    s = str(value).strip().lower().replace("μl", "").replace("µl", "")
+    s = s.replace("ul", "").replace("μ", "").strip()
+    if not s:
+        return 0.0
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        raise ValueError("体积必须是数字（单位 μl）")
+    if v < 0:
+        raise ValueError("体积不能是负数")
+    if v > 1000000:
+        raise ValueError("体积过大，请检查单位（μl）")
+    return round(v, 2)
+
+
+def _fmt_vol(v) -> str:
+    """体积展示：95 / 12.5 / 100，不带多余的 0。"""
+    s = f"{round(float(v or 0), 2):.2f}".rstrip("0").rstrip(".")
+    return s or "0"
 
 
 def _freeze_box_public(row) -> dict:
@@ -2419,6 +2555,7 @@ def _freeze_box_public(row) -> dict:
     used = int(d.get("used") or 0)
     return {
         "id": d["id"],
+        "kind": d.get("kind") or "cell",
         "name": d.get("name") or "",
         "tank": d.get("tank") or "",
         "color": d.get("color") or "blue",
@@ -2431,13 +2568,18 @@ def _freeze_box_public(row) -> dict:
         "total": total,
         "used": used,
         "free": max(total - used, 0),
+        # 抗体库：整盒剩余体积合计（细胞冻存恒为 0）
+        "remain_total": round(float(d.get("remain_total") or 0), 2),
     }
 
 
-def _freeze_event_public(row) -> dict:
+def _freeze_event_public(row, kind: str = "cell") -> dict:
     d = dict(row)
     act = d.get("action") or ""
     src = d.get("source") or ""
+    k = freeze_kind(kind)
+    react = [x for x in str(d.get("react_species") or "").split(",") if x]
+    apps = [x for x in str(d.get("applications") or "").split(",") if x]
     return {
         "id": d["id"],
         "box_id": d["box_id"],
@@ -2447,7 +2589,12 @@ def _freeze_event_public(row) -> dict:
         "cell_name": d.get("cell_name") or "",
         "passage": d.get("passage") or "",
         "source": src,
-        "source_label": FREEZE_SOURCE_LABEL.get(src, src),
+        "source_label": SOURCE_LABEL_BY_KIND[k].get(src, src),
+        "react_species": react,
+        "react_labels": [AB_REACT_LABEL.get(x, x) for x in react],
+        "applications": apps,
+        "application_labels": [AB_APP_LABEL.get(x, x) for x in apps],
+        "volume": round(float(d.get("volume") or 0), 2),
         "date": d.get("ev_date") or "",
         "viability": d.get("viability") or "",
         "person": d.get("person") or "",
@@ -2456,23 +2603,27 @@ def _freeze_event_public(row) -> dict:
     }
 
 
-def list_freeze_boxes() -> list:
-    """全部盒子 + 每盒「总数 / 已占用 / 空闲」+ 全部格位。
+def list_freeze_boxes(kind: str = "cell") -> list:
+    """某一类库的全部盒子 + 每盒「总数 / 已占用 / 空闲 / 剩余体积」+ 全部格位。
 
     格位一并带回来：网格页要把所有盒子一次画满，分盒再请求 N 次反而慢
     （10 盒 × 81 格也就几百条，JSON 十几 KB）。
     """
+    k = freeze_kind(kind)
     sql = (
         "SELECT b.*, COUNT(s.id) AS total, "
-        "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used "
+        "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used, "
+        "COALESCE(SUM(s.remaining), 0) AS remain_total "
         "FROM freeze_boxes b LEFT JOIN freeze_slots s ON s.box_id = b.id "
+        "WHERE b.kind=? "
         "GROUP BY b.id ORDER BY b.sort, b.id"
     )
     with tx() as conn:
-        rows = conn.execute(sql).fetchall()
+        rows = conn.execute(sql, (k,)).fetchall()
         slot_rows = conn.execute(
-            "SELECT box_id, slot_no, status, cell_name FROM freeze_slots "
-            "ORDER BY box_id, slot_no").fetchall()
+            "SELECT s.box_id, s.slot_no, s.status, s.cell_name, s.remaining "
+            "FROM freeze_slots s JOIN freeze_boxes b ON b.id = s.box_id "
+            "WHERE b.kind=? ORDER BY s.box_id, s.slot_no", (k,)).fetchall()
     boxes = [_freeze_box_public(r) for r in rows]
     by_id = {b["id"]: b for b in boxes}
     for b in boxes:
@@ -2482,17 +2633,21 @@ def list_freeze_boxes() -> list:
         if b is not None:
             b["slots"].append({"slot_no": int(s["slot_no"]),
                                "status": s["status"] or "",
-                               "cell_name": s["cell_name"] or ""})
+                               "cell_name": s["cell_name"] or "",
+                               "remaining": round(float(s["remaining"] or 0), 2)})
     return boxes
 
 
 def create_freeze_box(name: str = "", n_rows: int = 9, n_cols: int = 9,
-                      tank: str = "", note: str = "") -> dict:
+                      tank: str = "", note: str = "", kind: str = "cell") -> dict:
     """建盒：插一条 freeze_boxes，并按 n_rows×n_cols 铺满格位。
 
     ★ 铺格和建盒在**同一个事务**里 —— 否则中途失败会留下一个没有格子的空盒子，
       前端渲染出来就是一片空白，看上去像 bug。
+    ★ kind 决定这是细胞冻存盒还是抗体盒；名字自动编号也**按种类分别数**，
+      否则细胞冻存有几盒会把抗体盒的默认名挤成「盒子 4」。
     """
+    k = freeze_kind(kind)
     try:
         nr = int(n_rows or 9)
         nc = int(n_cols or 9)
@@ -2503,10 +2658,12 @@ def create_freeze_box(name: str = "", n_rows: int = 9, n_cols: int = 9,
     now = _now()
     with tx() as conn:
         if not (name or "").strip():
-            n = conn.execute("SELECT COUNT(*) FROM freeze_boxes").fetchone()[0]
+            n = conn.execute("SELECT COUNT(*) FROM freeze_boxes WHERE kind=?",
+                             (k,)).fetchone()[0]
             name = f"盒子 {int(n) + 1}"
         nxt = conn.execute(
-            "SELECT COALESCE(MAX(sort), 0) + 1 FROM freeze_boxes").fetchone()[0]
+            "SELECT COALESCE(MAX(sort), 0) + 1 FROM freeze_boxes WHERE kind=?",
+            (k,)).fetchone()[0]
         # 专属色：优先挑还没被别的盒子占用的颜色（7 个以内必然不撞），
         # 都被占满了才退化成从全色盘随机。建好之后固定不变，刷新也不会换色。
         used = {r["color"] for r in conn.execute(
@@ -2514,18 +2671,19 @@ def create_freeze_box(name: str = "", n_rows: int = 9, n_cols: int = 9,
         free = [c for c in FREEZE_BOX_COLORS if c not in used] or FREEZE_BOX_COLORS
         color = random.choice(free)
         cur = conn.execute(
-            "INSERT INTO freeze_boxes(name, tank, color, n_rows, n_cols, sort, note, "
-            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (name.strip(), (tank or "").strip(), color, nr, nc, int(nxt or 1),
+            "INSERT INTO freeze_boxes(kind, name, tank, color, n_rows, n_cols, sort, note, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (k, name.strip(), (tank or "").strip(), color, nr, nc, int(nxt or 1),
              (note or "").strip(), now, now))
         bid = cur.lastrowid
         conn.executemany(
-            "INSERT INTO freeze_slots(box_id, slot_no, status, cell_name, updated_at) "
-            "VALUES(?,?,'','',?)",
+            "INSERT INTO freeze_slots(box_id, slot_no, status, cell_name, remaining, "
+            "updated_at) VALUES(?,?,'','',0,?)",
             [(bid, i + 1, now) for i in range(nr * nc)])
         row = conn.execute(
             "SELECT b.*, COUNT(s.id) AS total, "
-            "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used "
+            "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used, "
+            "COALESCE(SUM(s.remaining), 0) AS remain_total "
             "FROM freeze_boxes b LEFT JOIN freeze_slots s ON s.box_id=b.id "
             "WHERE b.id=? GROUP BY b.id", (bid,)).fetchone()
     return _freeze_box_public(row)
@@ -2571,56 +2729,63 @@ def freeze_box_detail(bid: int) -> dict | None:
     with tx() as conn:
         row = conn.execute(
             "SELECT b.*, COUNT(s.id) AS total, "
-            "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used "
+            "COALESCE(SUM(CASE WHEN s.status='stored' THEN 1 ELSE 0 END), 0) AS used, "
+            "COALESCE(SUM(s.remaining), 0) AS remain_total "
             "FROM freeze_boxes b LEFT JOIN freeze_slots s ON s.box_id=b.id "
             "WHERE b.id=? GROUP BY b.id", (int(bid),)).fetchone()
         if not row:
             return None
         slots = conn.execute(
-            "SELECT slot_no, status, cell_name FROM freeze_slots "
+            "SELECT slot_no, status, cell_name, remaining FROM freeze_slots "
             "WHERE box_id=? ORDER BY slot_no", (int(bid),)).fetchall()
     box = _freeze_box_public(row)
     box["slots"] = [{"slot_no": int(s["slot_no"]),
                      "status": s["status"] or "",
-                     "cell_name": s["cell_name"] or ""} for s in slots]
+                     "cell_name": s["cell_name"] or "",
+                     "remaining": round(float(s["remaining"] or 0), 2)} for s in slots]
     return box
 
 
 def freeze_slot_events(bid: int, slot_no: int) -> list:
     """某一格的存取流水（倒序：最新一条在最上面）。"""
     with tx() as conn:
+        box = conn.execute("SELECT kind FROM freeze_boxes WHERE id=?", (int(bid),)).fetchone()
+        kind = freeze_kind(box["kind"]) if box else "cell"
         rows = conn.execute(
             "SELECT * FROM freeze_events WHERE box_id=? AND slot_no=? "
             "ORDER BY id DESC", (int(bid), int(slot_no))).fetchall()
-    return [_freeze_event_public(r) for r in rows]
+    return [_freeze_event_public(r, kind) for r in rows]
 
 
-def search_freeze_cells(keyword: str, limit: int = 200) -> list:
-    """按细胞名搜**所有在库格位**（跨盒子），供「我要找 A549 在哪几格」用。
+def search_freeze_cells(keyword: str, limit: int = 200, kind: str = "cell") -> list:
+    """按细胞名 / 抗体名搜**所有在库格位**（跨盒子）。
 
-    只搜 status='stored' 的格 —— 已经复苏/取走的位置不该出现在结果里，
+    只搜 status='stored' 的格 —— 已经复苏/取完的位置不该出现在结果里，
     否则查出来一堆空位，等于没查。
-    代次 / 来源 / 冻存日期取该格**最近一条「冻存」记录**（用相关子查询，
-    结果集最多几百条，一次查完比拼 N+1 更省事）。
+    代次 / 来源 / 入库日期取该格**最近一条「入库类」记录**（用相关子查询，
+    结果集最多几百条，一次查完比拼 N+1 更省事）。抗体库（kind=ab）额外带剩余体积。
     """
+    k = freeze_kind(kind)
+    first_act = "in" if k == "ab" else "freeze"
     kw = (keyword or "").strip()
     if not kw:
         return []
     like = f"%{kw}%"
     sql = (
-        "SELECT s.box_id, s.slot_no, s.cell_name, b.name AS box_name, b.tank, "
+        "SELECT s.box_id, s.slot_no, s.cell_name, s.remaining, b.name AS box_name, b.tank, "
         "  (SELECT e.passage FROM freeze_events e WHERE e.box_id=s.box_id "
-        "     AND e.slot_no=s.slot_no AND e.action='freeze' ORDER BY e.id DESC LIMIT 1) AS passage, "
+        "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS passage, "
         "  (SELECT e.source  FROM freeze_events e WHERE e.box_id=s.box_id "
-        "     AND e.slot_no=s.slot_no AND e.action='freeze' ORDER BY e.id DESC LIMIT 1) AS source, "
+        "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS source, "
         "  (SELECT e.ev_date FROM freeze_events e WHERE e.box_id=s.box_id "
-        "     AND e.slot_no=s.slot_no AND e.action='freeze' ORDER BY e.id DESC LIMIT 1) AS ev_date "
+        "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS ev_date "
         "FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
-        "WHERE s.status='stored' AND s.cell_name LIKE ? "
+        "WHERE b.kind=? AND s.status='stored' AND s.cell_name LIKE ? "
         "ORDER BY b.sort, b.id, s.slot_no LIMIT ?"
     )
     with tx() as conn:
-        rows = conn.execute(sql, (like, int(limit or 200))).fetchall()
+        rows = conn.execute(sql, (first_act, first_act, first_act, k, like,
+                                  int(limit or 200))).fetchall()
     out = []
     for r in rows:
         src = r["source"] or ""
@@ -2630,21 +2795,23 @@ def search_freeze_cells(keyword: str, limit: int = 200) -> list:
             "tank": r["tank"] or "",
             "slot_no": int(r["slot_no"]),
             "cell_name": r["cell_name"] or "",
+            "remaining": round(float(r["remaining"] or 0), 2),
             "passage": r["passage"] or "",
             "source": src,
-            "source_label": FREEZE_SOURCE_LABEL.get(src, src),
+            "source_label": SOURCE_LABEL_BY_KIND[k].get(src, src),
             "date": r["ev_date"] or "",
         })
     return out
 
 
 def add_freeze_events_batch(payload: dict, user=None) -> dict:
-    """一次给多个格位写同一条记录（批量冻存 / 批量复苏）。
+    """一次给多个格位写同一条记录（批量冻存 / 批量复苏 / 批量入库 / 批量取用）。
 
     ★ 不静默覆盖：
-      · 批量冻存 → 目标格**已经有管**的直接跳过，记进 skipped；
-      · 批量复苏 → 目标格**本来就是空的**同样跳过。
-      调用方拿 skipped 去提示用户，比一句「成功」诚实。
+      · 批量入库（冻存） → 目标格**已经有东西**的直接跳过，记进 skipped；
+      · 批量取用（复苏） → 目标格**本来就是空的**同样跳过。
+      · 抗体库取用时**体积不够的格**单独记进 short，不写好再算成负数。
+      调用方拿 skipped / short 去提示用户，比一句「成功」诚实。
     ★ 全部格位先校验范围，再开始写 —— 有一个越界就整单拒绝，不写一半。
     """
     user = user or {}
@@ -2665,33 +2832,45 @@ def add_freeze_events_batch(payload: dict, user=None) -> dict:
             slots.append(v)
     if len(slots) > 200:
         raise ValueError("一次最多处理 200 格")
-    action = str(payload.get("action") or "").strip()
-    if action not in _FREEZE_AFTER:
-        raise ValueError("动作不合法")
-    cell = str(payload.get("cell_name") or "").strip()
-    if action == "freeze" and not cell:
-        raise ValueError("冻存需要填写细胞名称")
-    source = _freeze_norm_source(payload.get("source"))
-    ev_date = str(payload.get("ev_date") or "").strip() or datetime.now().strftime("%Y-%m-%d")
-    person = str(payload.get("person") or "").strip()
-    if not person:
-        person = person_label(user) if (user and user.get("username")) else ""
-    passage = str(payload.get("passage") or "").strip()
-    viability = str(payload.get("viability") or "").strip()
-    note = str(payload.get("note") or "").strip()
     now = _now()
-    added, skipped = [], []
+    added, skipped, short = [], [], []
     with tx() as conn:
         box = conn.execute("SELECT * FROM freeze_boxes WHERE id=?", (bid,)).fetchone()
         if not box:
             raise ValueError("盒子不存在")
+        kind = freeze_kind(box["kind"])
+        after = _kind_actions(kind)
+        action = str(payload.get("action") or "").strip()
+        if action not in after:
+            raise ValueError("动作不合法")
+        cell = str(payload.get("cell_name") or "").strip()
+        if action == "freeze" and not cell:
+            raise ValueError("冻存需要填写细胞名称")
+        if kind == "ab" and action == "in" and not cell:
+            raise ValueError("入库需要填写抗体名称")
+        volume = _norm_volume(payload.get("volume")) if kind == "ab" else 0.0
+        if kind == "ab" and volume <= 0:
+            raise ValueError("请填写体积（μl）")
+        source = _freeze_norm_source(payload.get("source"), kind)
+        react = (_norm_multi(payload.get("react_species"), AB_REACT_LABEL, "反应种属")
+                 if kind == "ab" else [])
+        apps = (_norm_multi(payload.get("applications"), AB_APP_LABEL, "应用")
+                if kind == "ab" else [])
+        react_s, apps_s = _join_keys(react), _join_keys(apps)
+        ev_date = str(payload.get("ev_date") or "").strip() or datetime.now().strftime("%Y-%m-%d")
+        person = str(payload.get("person") or "").strip()
+        if not person:
+            person = person_label(user) if (user and user.get("username")) else ""
+        passage = str(payload.get("passage") or "").strip()
+        viability = str(payload.get("viability") or "").strip()
+        note = str(payload.get("note") or "").strip()
         total = int(box["n_rows"] or 9) * int(box["n_cols"] or 9)
         for slot in slots:
             if not (1 <= slot <= total):
                 raise ValueError(f"格位 {slot} 超出范围（1~{total}）")
         for slot in slots:
             row = conn.execute(
-                "SELECT status FROM freeze_slots WHERE box_id=? AND slot_no=?",
+                "SELECT status, remaining FROM freeze_slots WHERE box_id=? AND slot_no=?",
                 (bid, slot)).fetchone()
             if row is None:
                 skipped.append(slot)
@@ -2700,53 +2879,113 @@ def add_freeze_events_batch(payload: dict, user=None) -> dict:
             if action == "freeze" and st == "stored":
                 skipped.append(slot)
                 continue
-            if action != "freeze" and st != "stored":
+            if action not in ("freeze", "in") and st != "stored":
                 skipped.append(slot)
                 continue
+            # 抗体库取用：体积不够就整格跳过，别写成负数再夹回 0（对不上账）
+            if kind == "ab" and action == "out":
+                if volume > float(row["remaining"] or 0) + 0.005:
+                    short.append(slot)
+                    continue
             conn.execute(
                 "INSERT INTO freeze_events(box_id, slot_no, action, cell_name, passage, "
-                "source, ev_date, viability, person, user_id, note, created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (bid, slot, action, cell, passage, source, ev_date, viability, person,
-                 int(user.get("id") or 0), note, now))
+                "source, react_species, applications, volume, ev_date, viability, person, "
+                "user_id, note, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (bid, slot, action, cell, passage, source, react_s, apps_s, volume, ev_date,
+                 viability, person, int(user.get("id") or 0), note, now))
             _recalc_slot(conn, bid, slot)
             added.append(slot)
-    return {"added": added, "skipped": skipped, "action": action,
+    return {"added": added, "skipped": skipped, "short": short, "action": action,
             "action_label": FREEZE_ACTION_LABEL.get(action, action)}
 
 
-def _freeze_norm_source(value) -> str:
-    """来源校验：只认 FREEZE_SOURCES 里的键，空值也允许（老记录 / 不想填）。"""
+def _freeze_norm_source(value, kind: str = "cell") -> str:
+    """来源校验：只认该库种类白名单里的键（细胞=中文来源，抗体=宿主种属），空值允许。"""
     s = str(value or "").strip()
     if not s:
         return ""
-    if s not in FREEZE_SOURCE_LABEL:
-        raise ValueError("来源不合法")
+    labels = SOURCE_LABEL_BY_KIND[freeze_kind(kind)]
+    if s not in labels:
+        raise ValueError("宿主种属不合法" if freeze_kind(kind) == "ab" else "来源不合法")
     return s
 
 
-def _recalc_slot(conn, box_id: int, slot_no: int) -> None:
-    """按「该格最新一条流水」重算格位状态。
+def _norm_multi(value, labels: dict, what: str) -> list:
+    """多选字段归一化：接受列表或逗号分隔串，只留白名单里的键（按传入顺序去重）。
+
+    空值 → []（不选就存空串），出现不认识的值直接拒，免得库里有读不懂的裸 key。
+    """
+    if isinstance(value, (list, tuple, set)):
+        raw = [str(v or "").strip() for v in value]
+    else:
+        raw = [x.strip() for x in str(value or "").replace("；", ",").split(",")]
+    out = []
+    for k in raw:
+        if not k:
+            continue
+        if k not in labels:
+            raise ValueError(f"{what}不合法：{k}")
+        if k not in out:
+            out.append(k)
+    return out
+
+
+def _join_keys(keys: list) -> str:
+    return ",".join(keys or [])
+
+
+def _recalc_slot(conn, box_id: int, slot_no: int, kind: str | None = None) -> None:
+    """按整格流水重算格位状态（细胞冻存 = 最新一条；抗体库 = 累计剩余体积）。
 
     ★ 这是流水可编辑/删除之后的**唯一状态来源**：新增、编辑、删除都要走它。
-      判断口径跟 add_freeze_event 当初写状态时完全一致：
+      细胞冻存口径：
         最新一条是 freeze → stored + 记下细胞名；其余动作 → 空闲 + 清空细胞名。
         历史流水里可能还有已停用的 take / discard，_FREEZE_AFTER 里查不到 → 同样算空闲。
+      抗体库口径（2026-12-14）：
+        剩余 = Σ入库体积 − Σ取用体积（流水顺序无关，全累计）；
+        剩余 > 0 → 在库（名字取最后一次入库的名字），否则空闲并把名字清掉。
+        取用不可能把体积取成负数 —— 写入前就拦了，这里再夹一次兜底老数据。
       一条都不剩（全删光）→ 空闲。
     """
-    last = conn.execute(
-        "SELECT action, cell_name FROM freeze_events "
-        "WHERE box_id=? AND slot_no=? ORDER BY id DESC LIMIT 1",
-        (int(box_id), int(slot_no))).fetchone()
-    if not last:
-        status, name = "", ""
+    bid, sno = int(box_id), int(slot_no)
+    if kind is None:
+        row = conn.execute("SELECT kind FROM freeze_boxes WHERE id=?", (bid,)).fetchone()
+        kind = freeze_kind(row["kind"]) if row else "cell"
     else:
-        status = _FREEZE_AFTER.get(last["action"] or "", "")
-        name = (last["cell_name"] or "") if status == "stored" else ""
+        kind = freeze_kind(kind)
+    remain = 0.0
+    if kind == "ab":
+        rows = conn.execute(
+            "SELECT action, cell_name, volume FROM freeze_events "
+            "WHERE box_id=? AND slot_no=? ORDER BY id", (bid, sno)).fetchall()
+        name = ""
+        for r in rows:
+            v = float(r["volume"] or 0)
+            if (r["action"] or "") == "in":
+                remain += v
+                if (r["cell_name"] or "").strip():
+                    name = r["cell_name"].strip()
+            elif (r["action"] or "") == "out":
+                remain -= v
+        remain = max(round(remain, 2), 0.0)
+        status = "stored" if remain > 0.005 else ""
+        if not status:
+            name = ""
+    else:
+        last = conn.execute(
+            "SELECT action, cell_name FROM freeze_events "
+            "WHERE box_id=? AND slot_no=? ORDER BY id DESC LIMIT 1",
+            (bid, sno)).fetchone()
+        if not last:
+            status, name = "", ""
+        else:
+            status = _FREEZE_AFTER.get(last["action"] or "", "")
+            name = (last["cell_name"] or "") if status == "stored" else ""
     conn.execute(
-        "UPDATE freeze_slots SET status=?, cell_name=?, updated_at=? "
+        "UPDATE freeze_slots SET status=?, cell_name=?, remaining=?, updated_at=? "
         "WHERE box_id=? AND slot_no=?",
-        (status, name, _now(), int(box_id), int(slot_no)))
+        (status, name, remain, _now(), bid, sno))
 
 
 def _freeze_event_row(conn, eid: int):
@@ -2758,9 +2997,11 @@ def add_freeze_event(payload: dict, user=None) -> dict:
 
     校验要点：
       · 盒子和格位必须真实存在（格位越界 / 盒子被删都会在这里被拦下）
-      · 动作必须是四个之一，**不认识的直接拒**，不静默当成冻存
-      · 「冻存」必须给细胞系名，否则网格上只剩一个色块，等于没记
-      · 来源（人源/大鼠源/…）要么空，要么必须是四个之一
+      · 动作必须属于该库种类（细胞 冻存/复苏；抗体 入库/取用），**不认识的直接拒**
+      · 「冻存 / 入库」必须给名称，否则网格上只剩一个色块，等于没记
+      · 来源要么空，要么必须是该库白名单里的值（细胞=人源…；抗体=宿主种属）
+      · 抗体的反应种属 / 应用只能是预设选项，应用可多选
+      · 抗体库必须有体积；取用不能超过该格剩余体积（否则账目会变成负数）
     """
     user = user or {}
     try:
@@ -2768,13 +3009,7 @@ def add_freeze_event(payload: dict, user=None) -> dict:
         slot = int(payload.get("slot_no") or 0)
     except (TypeError, ValueError):
         raise ValueError("盒子或格位编号不合法")
-    action = str(payload.get("action") or "").strip()
-    if action not in _FREEZE_AFTER:
-        raise ValueError("动作不合法")
     cell = str(payload.get("cell_name") or "").strip()
-    if action == "freeze" and not cell:
-        raise ValueError("冻存需要填写细胞名称")
-    source = _freeze_norm_source(payload.get("source"))
     ev_date = str(payload.get("ev_date") or "").strip() or datetime.now().strftime("%Y-%m-%d")
     person = str(payload.get("person") or "").strip()
     if not person:
@@ -2786,42 +3021,92 @@ def add_freeze_event(payload: dict, user=None) -> dict:
         box = conn.execute("SELECT * FROM freeze_boxes WHERE id=?", (bid,)).fetchone()
         if not box:
             raise ValueError("盒子不存在")
+        kind = freeze_kind(box["kind"])
+        action = str(payload.get("action") or "").strip()
+        if action not in _kind_actions(kind):
+            raise ValueError("动作不合法")
+        if action == "freeze" and not cell:
+            raise ValueError("冻存需要填写细胞名称")
+        if kind == "ab" and action == "in" and not cell:
+            raise ValueError("入库需要填写抗体名称")
+        volume = _norm_volume(payload.get("volume")) if kind == "ab" else 0.0
+        if kind == "ab" and volume <= 0:
+            raise ValueError("请填写体积（μl）")
+        source = _freeze_norm_source(payload.get("source"), kind)
+        react = (_norm_multi(payload.get("react_species"), AB_REACT_LABEL, "反应种属")
+                 if kind == "ab" else [])
+        apps = (_norm_multi(payload.get("applications"), AB_APP_LABEL, "应用")
+                if kind == "ab" else [])
         total = int(box["n_rows"] or 9) * int(box["n_cols"] or 9)
         if not (1 <= slot <= total):
             raise ValueError(f"格位超出范围（1~{total}）")
+        if kind == "ab" and action == "out":
+            cur = conn.execute(
+                "SELECT remaining FROM freeze_slots WHERE box_id=? AND slot_no=?",
+                (bid, slot)).fetchone()
+            remain = float(cur["remaining"] or 0) if cur else 0.0
+            if volume > remain + 0.005:
+                raise ValueError(f"取用量超过剩余体积（剩余 {_fmt_vol(remain)} μl）")
         cur = conn.execute(
             "INSERT INTO freeze_events(box_id, slot_no, action, cell_name, passage, "
-            "source, ev_date, viability, person, user_id, note, created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "source, react_species, applications, volume, ev_date, viability, person, "
+            "user_id, note, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (bid, slot, action, cell, str(payload.get("passage") or "").strip(),
-             source, ev_date, str(payload.get("viability") or "").strip(),
+             source, _join_keys(react), _join_keys(apps), volume, ev_date,
+             str(payload.get("viability") or "").strip(),
              person, int(user.get("id") or 0), str(payload.get("note") or "").strip(), now))
         eid = cur.lastrowid
-        _recalc_slot(conn, bid, slot)
+        _recalc_slot(conn, bid, slot, kind)
         ev = _freeze_event_row(conn, eid)
-    return _freeze_event_public(ev)
+    return _freeze_event_public(ev, kind)
 
 
 def update_freeze_event(eid: int, payload: dict):
     """改一条流水。盒子与格位**不允许改**（要挪位置就重新记一条）。
 
-    改完必须重算该格状态 —— 比如把「冻存」改成「复苏」，格子就该回空闲。
+    改完必须重算该格状态 —— 比如把「冻存」改成「复苏」，格子就该回空闲；
+    抗体库改体积 / 改方向后，剩余体积也要重新累计。
     返回新的 event；单子不存在返回 None。
     """
     action = str(payload.get("action") or "").strip()
-    if action and action not in _FREEZE_AFTER:
-        raise ValueError("动作不合法")
     source = payload.get("source")
     with tx() as conn:
         row = _freeze_event_row(conn, eid)
         if not row:
             return None
         row = dict(row)
+        box = conn.execute("SELECT kind FROM freeze_boxes WHERE id=?",
+                           (int(row["box_id"]),)).fetchone()
+        kind = freeze_kind(box["kind"]) if box else "cell"
+        after = _kind_actions(kind)
+        if action and action not in after:
+            raise ValueError("动作不合法")
         new_action = action or row.get("action") or ""
         cell = (str(payload.get("cell_name")).strip() if "cell_name" in payload
                 else (row.get("cell_name") or ""))
         if new_action == "freeze" and not cell:
             raise ValueError("冻存需要填写细胞名称")
+        if kind == "ab" and new_action == "in" and not cell:
+            raise ValueError("入库需要填写抗体名称")
+        new_volume = (float(row.get("volume") or 0) if kind != "ab"
+                      else (_norm_volume(payload.get("volume")) if "volume" in payload
+                            else float(row.get("volume") or 0)))
+        if kind == "ab":
+            if new_volume <= 0:
+                raise ValueError("请填写体积（μl）")
+            # 改完之后不能把该格算成负数：拿「除本条以外的累计」做一次预演
+            others = conn.execute(
+                "SELECT action, volume FROM freeze_events "
+                "WHERE box_id=? AND slot_no=? AND id<>?",
+                (int(row["box_id"]), int(row["slot_no"]), int(eid))).fetchall()
+            total = 0.0
+            for r in others:
+                v = float(r["volume"] or 0)
+                total += v if (r["action"] or "") == "in" else -v
+            total += new_volume if new_action == "in" else -new_volume
+            if total < -0.005:
+                raise ValueError("改完之后该格剩余体积会变成负数，请先调小取用量")
         sets, args = [], []
         if action:
             sets.append("action=?")
@@ -2829,12 +3114,23 @@ def update_freeze_event(eid: int, payload: dict):
         if "cell_name" in payload:
             sets.append("cell_name=?")
             args.append(cell)
+        if kind == "ab" and "volume" in payload:
+            sets.append("volume=?")
+            args.append(new_volume)
         if "passage" in payload:
             sets.append("passage=?")
             args.append(str(payload.get("passage") or "").strip())
         if source is not None:
             sets.append("source=?")
-            args.append(_freeze_norm_source(source))
+            args.append(_freeze_norm_source(source, kind))
+        if kind == "ab" and "react_species" in payload:
+            sets.append("react_species=?")
+            args.append(_join_keys(_norm_multi(payload.get("react_species"),
+                                               AB_REACT_LABEL, "反应种属")))
+        if kind == "ab" and "applications" in payload:
+            sets.append("applications=?")
+            args.append(_join_keys(_norm_multi(payload.get("applications"),
+                                               AB_APP_LABEL, "应用")))
         if "ev_date" in payload:
             sets.append("ev_date=?")
             args.append(str(payload.get("ev_date") or "").strip())
@@ -2848,12 +3144,12 @@ def update_freeze_event(eid: int, payload: dict):
             sets.append("note=?")
             args.append(str(payload.get("note") or "").strip())
         if not sets:
-            return _freeze_event_public(row)
+            return _freeze_event_public(row, kind)
         args.append(int(eid))
         conn.execute(f"UPDATE freeze_events SET {', '.join(sets)} WHERE id=?", args)
-        _recalc_slot(conn, row["box_id"], row["slot_no"])
+        _recalc_slot(conn, row["box_id"], row["slot_no"], kind)
         new = _freeze_event_row(conn, eid)
-    return _freeze_event_public(new)
+    return _freeze_event_public(new, kind)
 
 
 def delete_freeze_event(eid: int) -> bool:
@@ -2867,13 +3163,37 @@ def delete_freeze_event(eid: int) -> bool:
     return True
 
 
-def freeze_summary() -> dict:
-    """全局概览：几个盒子、多少格、在库多少管。"""
+def freeze_summary(kind: str = "cell") -> dict:
+    """某一类库的全局概览：几个盒子、多少格、在库多少（管 / 支）、剩余总体积。"""
+    k = freeze_kind(kind)
     with tx() as conn:
         row = conn.execute(
-            "SELECT (SELECT COUNT(*) FROM freeze_boxes) AS boxes, "
-            "(SELECT COUNT(*) FROM freeze_slots) AS slots, "
-            "(SELECT COUNT(*) FROM freeze_slots WHERE status='stored') AS stored"
-        ).fetchone()
-    return {"boxes": int(row["boxes"] or 0), "slots": int(row["slots"] or 0),
-            "stored": int(row["stored"] or 0)}
+            "SELECT (SELECT COUNT(*) FROM freeze_boxes WHERE kind=?) AS boxes, "
+            "(SELECT COUNT(*) FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
+            "   WHERE b.kind=?) AS slots, "
+            "(SELECT COUNT(*) FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
+            "   WHERE b.kind=? AND s.status='stored') AS stored, "
+            "(SELECT COALESCE(SUM(s.remaining), 0) FROM freeze_slots s "
+            "   JOIN freeze_boxes b ON b.id=s.box_id WHERE b.kind=?) AS remain",
+            (k, k, k, k)).fetchone()
+    return {"kind": k,
+            "boxes": int(row["boxes"] or 0),
+            "slots": int(row["slots"] or 0),
+            "stored": int(row["stored"] or 0),
+            "remain": round(float(row["remain"] or 0), 2)}
+
+
+def freeze_box_kind(bid: int) -> str | None:
+    """盒子属于哪个库（权限判定要用）；盒子不存在返回 None。"""
+    with tx() as conn:
+        row = conn.execute("SELECT kind FROM freeze_boxes WHERE id=?", (int(bid),)).fetchone()
+    return freeze_kind(row["kind"]) if row else None
+
+
+def freeze_event_kind(eid: int) -> str | None:
+    """一条流水属于哪个库（改 / 删流水时按它判权限）；不存在返回 None。"""
+    with tx() as conn:
+        row = conn.execute(
+            "SELECT b.kind FROM freeze_events e JOIN freeze_boxes b ON b.id=e.box_id "
+            "WHERE e.id=?", (int(eid),)).fetchone()
+    return freeze_kind(row["kind"]) if row else None

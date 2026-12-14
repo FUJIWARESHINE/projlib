@@ -1,23 +1,34 @@
 /* =========================================================================
-   项目库统计程序 · 细胞冻存
+   项目库统计程序 · 细胞冻存 / 抗体库
    -------------------------------------------------------------------------
-   · 左侧「细胞冻存」对所有登录用户可见；**只有管理员和含「细胞」岗位的账号能写**
+   · 左侧「细胞冻存」「抗体库」对所有登录用户可见；
+     **细胞冻存只有管理员和含「细胞」的账号能写**；
+     **抗体库管理员 + 细胞 / 分子 / 病理 都能写**（2026-12-14 用户确定）。
+   · 两个库共用同一套数据结构（后端 freeze_boxes.kind 区分）：
+       细胞冻存 = 一格「有管 / 空闲」，动作 冻存 / 复苏
+       抗体库   = 一格看**剩余体积**，动作 入库 / 取用（剩余 = Σ入库 − Σ取用）
+     所以本文件只有一份实现，靠 FZ.kind / FZ.cfg 切换文案与格位渲染。
    · 一个盒子 = n_rows × n_cols 个格位（默认 9×9 ＝ 81 格），编号 1..N
    · 叠层卡片：顶部点一个盒子，它就抽到最上面完整展开，其余叠在下面只露标题条
    · 格位多选：在网格里**拖出一个矩形**框选，或 Ctrl/⌘ 点击逐个增减、
-     Shift 点击从锚点矩形扩展；选完一次填信息，批量冻存 / 批量复苏。
+     Shift 点击从锚点矩形扩展；选完一次填信息，批量操作。
      **单击格子只是查看该格记录**，不会冒出批量操作条（2026-12-10 调整）
-   · 搜索：按细胞名列出**所有在库格位**（跨盒子），点结果直接跳到那一格
-   · 格位只有「有管在库」和「空闲」两态；复苏之后立刻回空闲。
-     存取记录可编辑 / 删除，后端每次都会按该格最新一条重算格位状态
+   · 搜索：按细胞名 / 抗体名列出**所有在库格位**（跨盒子），点结果直接跳到那一格
+   · 存取记录可编辑 / 删除，后端每次都会按该格流水重算格位状态
+     （抗体库按整格累计剩余体积，取到 0 自动回空闲）
    ========================================================================= */
 "use strict";
 
 const FZ = {
+  kind: "cell",        // 当前视图：cell 细胞冻存 / ab 抗体库
+  cfg: null,           // 文案与单位（FZ_UI 里取）
+  meta: null,          // 后端 /api/freeze/boxes 返回的 meta（动作、来源等）
   boxes: [],
-  summary: { boxes: 0, slots: 0, stored: 0 },
+  summary: { boxes: 0, slots: 0, stored: 0, remain: 0 },
   actions: [],
-  sources: [],
+  sources: [],        // 当前库的「来源」选项：细胞=人源…；抗体=宿主种属
+  reactOpts: [],      // 抗体库：反应种属选项
+  appOpts: [],        // 抗体库：应用选项（多选）
   active: 0,           // 当前展开（排在最上）的盒子 id
   sel: new Set(),      // 当前盒子被选中的格位号
   anchor: 0,           // Shift 扩展选择的锚点
@@ -28,8 +39,43 @@ const FZ = {
   searchSeq: 0,
 };
 
+/* 两类库的界面文案。后端 FREEZE_KINDS 里也有同一份（接口按 kind 返回），
+   这里只放前端自己要用、且不需要等服务端就能画出来的那些。 */
+const FZ_UI = {
+  cell: {
+    key: "cell",
+    title: "细胞冻存",
+    boxNoun: "冻存盒",
+    itemNoun: "细胞",
+    unit: "管",
+    inLabel: "冻存",
+    outLabel: "复苏",
+    searchPh: "搜索细胞名",
+    namePh: "如 HeLa / A549",
+    passageLabel: "代次",
+    passagePh: "如 P3",
+    tankLabel: "液氮罐（可选）",
+    tankPh: "例如 1 号罐",
+  },
+  ab: {
+    key: "ab",
+    title: "抗体库",
+    boxNoun: "抗体盒",
+    itemNoun: "抗体",
+    unit: "支",
+    inLabel: "入库",
+    outLabel: "取用",
+    searchPh: "搜索抗体名",
+    namePh: "如 Anti-GAPDH",
+    passageLabel: "批号",
+    passagePh: "如 GR3456789-1",
+    tankLabel: "存放位置（可选）",
+    tankPh: "例如 4℃ 冰箱 A 层",
+  },
+};
+
 // 历史流水里可能残留 take / discard（动作已停用），标签颜色保留，免得老记录没有样式
-const FZ_TAG_CLASS = { freeze: "freeze", thaw: "thaw", take: "take", discard: "discard" };
+const FZ_TAG_CLASS = { freeze: "freeze", thaw: "thaw", take: "take", discard: "discard", in: "freeze", out: "thaw" };
 
 function fzToday() {
   const d = new Date();
@@ -37,15 +83,99 @@ function fzToday() {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-/* 写权限：管理员，或岗位里含「细胞」。与后端 auth.can_edit_freeze 同口径。 */
-function fzCanEdit() {
+/* 体积展示：95 / 12.5 / 100，不带多余的 0（与后端 _fmt_vol 同口径） */
+function fzVol(v) {
+  const n = Number(v || 0);
+  return String(Number(n.toFixed(2)));
+}
+
+/* 写入的是不是体积型库（抗体库） */
+function fzIsVol(kind) {
+  return (kind || FZ.kind) === "ab";
+}
+
+/* ------------------------------------------------ 多选下拉（应用）
+   原生 <select multiple> 又丑又难用（Ctrl 才能多选），这里做成
+   「按钮 + 勾选面板」：按钮显示已选项，点开逐项勾，值从勾选框读。 */
+function fzMultiHtml(id, opts, selected) {
+  const sel = new Set(selected || []);
+  const text = opts.filter((o) => sel.has(o.key)).map((o) => o.label).join("、");
+  return `<div class="fz-ms" id="${esc(id)}">
+    <button type="button" class="input fz-ms-btn" data-ms-btn
+      aria-haspopup="true" aria-expanded="false">
+      <span class="fz-ms-text${text ? "" : " is-empty"}">${esc(text || "（不选）")}</span>
+      <svg class="fz-ms-car" width="14" height="14" viewBox="0 0 24 24" fill="none"
+        stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <div class="fz-ms-menu" hidden>
+      ${opts.map((o) => `<label class="fz-ms-opt" data-k="${esc(o.key)}">
+        <input type="checkbox" value="${esc(o.key)}"${sel.has(o.key) ? " checked" : ""}>
+        <span>${esc(o.label)}</span></label>`).join("")}
+    </div>
+  </div>`;
+}
+
+function fzBindMulti(root) {
+  const scope = root || document;
+  scope.querySelectorAll(".fz-ms").forEach((box) => {
+    if (box.dataset.bound) return;
+    box.dataset.bound = "1";
+    const btn = box.querySelector("[data-ms-btn]");
+    const menu = box.querySelector(".fz-ms-menu");
+    const sync = () => {
+      const picked = [...box.querySelectorAll("input:checked")].map((i) => {
+        const lab = box.querySelector(`label[data-k="${i.value}"]`);
+        return lab ? lab.textContent.trim() : i.value;
+      });
+      const t = box.querySelector(".fz-ms-text");
+      if (!t) return;
+      t.textContent = picked.join("、") || "（不选）";
+      t.classList.toggle("is-empty", !picked.length);
+    };
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const wasOpen = !menu.hidden;
+      document.querySelectorAll(".fz-ms-menu").forEach((m) => { m.hidden = true; });
+      menu.hidden = wasOpen;
+      btn.setAttribute("aria-expanded", String(!wasOpen));
+    });
+    menu.addEventListener("click", (e) => e.stopPropagation());
+    box.querySelectorAll("input[type=checkbox]").forEach((i) => i.addEventListener("change", sync));
+    sync();
+  });
+}
+
+function fzMultiValue(id) {
+  const box = $("#" + id);
+  if (!box) return [];
+  return [...box.querySelectorAll("input:checked")].map((i) => i.value);
+}
+
+function fzCloseMulti() {
+  document.querySelectorAll(".fz-ms-menu").forEach((m) => { m.hidden = true; });
+}
+
+/* 写权限：
+     · 管理员恒可
+     · 细胞冻存 = 岗位含「细胞」
+     · 抗体库   = 岗位含 细胞 / 分子 / 病理 任一
+   ⚠️ 与后端 auth.can_edit_freeze / can_edit_ab 必须一致，改一处记得改另一处。 */
+function fzCanEdit(kind) {
   if (isAdmin()) return true;
-  return myPlatforms().includes("cell");
+  const k = kind || FZ.kind;
+  const mine = myPlatforms();
+  if (k === "ab") return mine.some((p) => p === "cell" || p === "mol" || p === "path");
+  return mine.includes("cell");
 }
 
 /* ------------------------------------------------ 主视图 */
-VIEWS.freeze = async (root) => {
-  const canWrite = fzCanEdit();
+async function fzView(root, kind) {
+  const cfg = FZ_UI[kind] || FZ_UI.cell;
+  FZ.kind = cfg.key;
+  FZ.cfg = cfg;
+  FZ.meta = null;
+  const canWrite = fzCanEdit(cfg.key);
   root.innerHTML = `
     <div class="fz-page">
       <div class="fz-bar">
@@ -53,13 +183,13 @@ VIEWS.freeze = async (root) => {
         <div class="fz-bar-acts">
           <div class="fz-search-wrap">
             <input class="input fz-search-input" id="fzSearch" autocomplete="off"
-              placeholder="搜索细胞名" aria-label="搜索在库细胞">
+              placeholder="${esc(cfg.searchPh)}" aria-label="${esc(cfg.searchPh)}">
             <button class="fz-search-clear" id="fzSearchClear" hidden title="清空搜索">×</button>
             <div class="fz-search-res" id="fzSearchRes" hidden></div>
           </div>
           <button class="btn btn-ghost btn-sm" id="fzReload">刷新</button>
           <button class="btn btn-primary btn-sm" id="fzCreateBox"${canWrite ? "" : " disabled"}
-            title="${canWrite ? "新建一个冻存盒" : "只有管理员和细胞岗位可以新建盒子"}">新建盒子</button>
+            title="${canWrite ? "新建一个" + esc(cfg.boxNoun) : "当前账号没有" + esc(cfg.title) + "的写权限"}">新建盒子</button>
         </div>
       </div>
       <div id="fzBoxes"><div class="loading">加载中…</div></div>
@@ -75,7 +205,10 @@ VIEWS.freeze = async (root) => {
   fzBindSearch();
   fzBindGlobal();
   await fzLoad();
-};
+}
+
+VIEWS.freeze = (root) => fzView(root, "cell");
+VIEWS.ab = (root) => fzView(root, "ab");
 
 /* document 级监听只绑一次（拖动结束 / Esc 退出多选 / 点空白关搜索面板） */
 function fzBindGlobal() {
@@ -94,6 +227,8 @@ function fzBindGlobal() {
   document.addEventListener("mousedown", (e) => {
     const wrap = document.querySelector(".fz-search-wrap");
     if (wrap && !wrap.contains(e.target)) fzCloseSearch();
+    // 点空白处收起「应用」多选面板（点面板内部不关，交给它自己处理）
+    if (!e.target.closest || !e.target.closest(".fz-ms")) fzCloseMulti();
   });
   // 窗口缩放会改变格子宽度 → 名字要重新量一次（防抖，别每帧都量 81 个）
   let fitT = 0;
@@ -107,17 +242,23 @@ async function fzLoad(notify = false) {
   const wrap = $("#fzBoxes");
   if (!wrap) return;
   wrap.innerHTML = '<div class="loading">加载中…</div>';
+  const kind = FZ.kind;
   let d;
   try {
-    d = (await api("/api/freeze/boxes")).data;
+    d = (await api(`/api/freeze/boxes?kind=${encodeURIComponent(kind)}`)).data;
   } catch (e) {
     wrap.innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`;
     return;
   }
+  // 切换视图／异步返回竞态：回来的不是当前库就丢掉（否则会把冻存数据画进抗体库）
+  if (d.kind && d.kind !== FZ.kind) return;
+  FZ.meta = d.meta || null;
   FZ.boxes = d.boxes || [];
-  FZ.summary = d.summary || { boxes: 0, slots: 0, stored: 0 };
+  FZ.summary = d.summary || { boxes: 0, slots: 0, stored: 0, remain: 0 };
   FZ.actions = d.actions || [];
   FZ.sources = d.sources || [];
+  FZ.reactOpts = d.react_species || [];
+  FZ.appOpts = d.applications || [];
   // 盒子被删 / 换了一批 → 选中集合作废，免得批量操作打到别的盒子
   if (!FZ.boxes.some((b) => b.id === FZ.active)) {
     FZ.active = 0;
@@ -130,8 +271,12 @@ async function fzLoad(notify = false) {
   }
   const info = $("#fzBarInfo");
   if (info) {
+    const cfg = FZ.cfg || FZ_UI[FZ.kind];
     const ro = fzCanEdit() ? "" : ' · <span class="fz-ro">只读</span>';
-    info.innerHTML = `共 <b>${FZ.summary.boxes}</b> 个盒子 · <b>${FZ.summary.slots}</b> 个格位 · 在库 <b>${FZ.summary.stored}</b> 管${ro}`;
+    const vol = fzIsVol()
+      ? ` · 剩余总量 <b>${fzVol(FZ.summary.remain)}</b> μl`
+      : "";
+    info.innerHTML = `共 <b>${FZ.summary.boxes}</b> 个盒子 · <b>${FZ.summary.slots}</b> 个格位 · 在库 <b>${FZ.summary.stored}</b> ${cfg.unit}${vol}${ro}`;
   }
   fzRender();
   if (notify) toast("已刷新");
@@ -141,9 +286,10 @@ function fzRender() {
   const wrap = $("#fzBoxes");
   if (!wrap) return;
   if (!FZ.boxes.length) {
+    const cfg = FZ.cfg || FZ_UI.cell;
     wrap.innerHTML = `
       <div class="card"><div class="card-body">
-        <div class="empty"><p>还没有冻存盒${fzCanEdit() ? "，点右上角「新建盒子」开始" : ""}</p></div>
+        <div class="empty"><p>还没有${esc(cfg.boxNoun)}${fzCanEdit() ? "，点右上角「新建盒子」开始" : ""}</p></div>
       </div></div>`;
     return;
   }
@@ -243,12 +389,16 @@ function fzSwitch(id, fromEl) {
 /* 展开的那张：完整网格 */
 function fzActiveCardHtml(box) {
   const canWrite = fzCanEdit();
+  const cfg = FZ.cfg || FZ_UI.cell;
+  const volMeta = fzIsVol()
+    ? ` · 剩余 <b>${fzVol(box.remain_total)}</b> μl`
+    : "";
   return `
     <div class="card fz-box" data-fzc="${esc(box.color || "blue")}">
       <div class="card-head">
         <div class="fz-box-title">
           <h3><span class="fz-box-dot" aria-hidden="true"></span>${esc(box.name)}</h3>
-          <span class="fz-box-meta">已占用 <b>${box.used}</b> · 空闲 <b>${box.free}</b>${
+          <span class="fz-box-meta">已占用 <b>${box.used}</b> · 空闲 <b>${box.free}</b>${volMeta}${
             box.tank ? ` · ${esc(box.tank)}` : ""}</span>
         </div>
         <div class="fz-box-acts">
@@ -260,7 +410,7 @@ function fzActiveCardHtml(box) {
       </div>
 
       <div class="card-body tight">
-        <div class="fz-grid" style="--cols:${box.n_cols}">
+        <div class="fz-grid${fzIsVol() ? " fz-grid-vol" : ""}" style="--cols:${box.n_cols}">
           ${fzCellsHtml(box)}
         </div>
       </div>
@@ -270,8 +420,8 @@ function fzActiveCardHtml(box) {
         <span class="fz-selbar-n">已选 <b id="fzSelCount">0</b> 格</span>
         <span class="fz-selbar-hint">拖动框选，或 Ctrl / ⌘ 点击逐个增减（单击格子只是查看记录）</span>
         <div class="fz-selbar-acts">
-          <button class="btn btn-green btn-sm" id="fzSelFreeze">批量冻存</button>
-          <button class="btn btn-primary btn-sm" id="fzSelThaw">批量复苏</button>
+          <button class="btn btn-green btn-sm" id="fzSelFreeze">批量${cfg.inLabel}</button>
+          <button class="btn btn-primary btn-sm" id="fzSelThaw">批量${cfg.outLabel}</button>
           <button class="btn btn-ghost btn-sm" id="fzSelClear">取消选择</button>
         </div>
       </div>` : ""}
@@ -283,20 +433,34 @@ function fzActiveCardHtml(box) {
    （2026-12-11：原来是把其余盒子一条条横铺在卡片下面，盒子一多就全堆到页面底部；
      现在并排放在右边，整行铺满宽度。名字竖排，去掉「点开」两个字。） */
 function fzFoldHtml(box, i) {
+  const vol = fzIsVol() ? ` · ${fzVol(box.remain_total)}μl` : "";
   return `
     <button class="fz-fold" data-open="${box.id}" data-fzc="${esc(box.color || "blue")}"
       style="z-index:${20 - i}" title="展开 ${esc(box.name)}">
       <span class="fz-fold-dot" aria-hidden="true"></span>
       <span class="fz-fold-name">${esc(box.name)}</span>
-      <span class="fz-fold-meta">${box.used}/${box.total}</span>
+      <span class="fz-fold-meta">${box.used}/${box.total}${vol}</span>
     </button>`;
 }
 
 function fzCellsHtml(box) {
+  const vol = fzIsVol();
   return (box.slots || []).map((s) => {
     const on = s.status === "stored";
     const name = s.cell_name || "";
     const sel = FZ.sel.has(s.slot_no) ? " is-sel" : "";
+    if (vol) {
+      // 抗体库：编号在左上，抗体名贴右上（长名省略），**剩余体积居中放大** —— 一格主要就看这个数
+      const remain = on ? fzVol(s.remaining) : "";
+      const low = on && Number(s.remaining) <= 10 ? " low" : "";
+      const label = `第 ${s.slot_no} 格 · ${on ? `剩余 ${remain} μl` : "空闲"}${name ? " · " + name : ""}`;
+      return `<button class="fz-cell fz-cell-vol${on ? " is-on" : ""}${low}${sel}" data-box="${box.id}"
+        data-slot="${s.slot_no}" aria-label="${esc(label)}" title="${esc(label)}">
+        <span class="fz-no">${s.slot_no}</span>
+        ${on ? `<span class="fz-vol"><b>${esc(remain)}</b><i>μl</i></span>` : ""}
+        ${on && name ? `<span class="fz-cell-name">${esc(name)}</span>` : ""}
+      </button>`;
+    }
     const label = `第 ${s.slot_no} 格 · ${on ? "在库" : "空闲"}${name ? " · " + name : ""}`;
     return `<button class="fz-cell${on ? " is-on" : ""}${sel}" data-box="${box.id}"
       data-slot="${s.slot_no}" aria-label="${esc(label)}" title="${esc(label)}">
@@ -411,17 +575,21 @@ function fzPaintSel() {
   if (num) num.textContent = String(FZ.sel.size);
 }
 
-/* 细胞名字自适应宽度：名字长就把字号往下缩，保证**一行放得下**；
-   放得下时保持默认字号不动。格子宽度会变（切盒子 / 拉窗口），所以要重算。 */
+/* 名字自适应宽度：名字长就把字号往下缩，保证**一行放得下**；
+   放得下时保持默认字号不动。格子宽度会变（切盒子 / 拉窗口），所以要重算。
+   抗体库的荧光标签给一个更高的下限（9.5px）：抗体名普遍比细胞名长，
+   再往下缩就糊成一团了，宁可早点用省略号（完整名字在 title 里）。 */
 function fzFitCellNames() {
   const names = $$("#fzBoxes .fz-cell-name");
   if (!names.length) return;
-  const PAD = 12;                       // 气泡左右内边距合计，不随字号变
   const range = document.createRange();
   names.forEach((el) => {
     el.style.fontSize = "";             // 先回默认，再按需缩
     const cell = el.parentElement;
     if (!cell) return;
+    const isVol = cell.classList.contains("fz-cell-vol");
+    const PAD = isVol ? 10 : 12;        // 气泡左右内边距合计（抗体库 1px 5px，冻存 1px 6px）
+    const MIN_FS = isVol ? 9.5 : 8;
     // 气泡的 max-width 就是 padding box 宽减 8（见 styles.css）
     const room = cell.clientWidth - 8;  // 气泡可用总宽
     const avail = room - PAD - 2;       // 文字可用宽（留 2px 余量，卡太紧会被省略号吃掉）
@@ -433,13 +601,13 @@ function fzFitCellNames() {
     let tw = range.getBoundingClientRect().width;
     if (tw <= avail) return;            // 放得下 → 维持原字号
     const base = parseFloat(getComputedStyle(el).fontSize) || 12;
-    let fs = Math.max(8, Math.min(base, base * avail / tw));
+    let fs = Math.max(MIN_FS, Math.min(base, base * avail / tw));
     el.style.fontSize = `${fs.toFixed(2)}px`;
     // 字宽不是严格线性的，量一次补正，避免还差几像素
     range.selectNodeContents(el);
     tw = range.getBoundingClientRect().width;
     if (tw > avail) {
-      el.style.fontSize = `${Math.max(8, fs * avail / tw).toFixed(2)}px`;
+      el.style.fontSize = `${Math.max(MIN_FS, fs * avail / tw).toFixed(2)}px`;
     }
   });
 }
@@ -456,22 +624,28 @@ function fzWatchGrid() {
   fzWatchGrid.ro.observe(grid);
 }
 
-/* ------------------------------------------------ 批量冻存 / 复苏 */
+/* ------------------------------------------------ 批量操作（冻存/复苏 · 入库/取用） */
 function fzBatchDialog(action) {
   const slots = [...FZ.sel].sort((a, b) => a - b);
   if (!slots.length) return;
   const box = FZ.boxes.find((b) => b.id === FZ.active);
   if (!box) return;
-  const isFreeze = action === "freeze";
+  const cfg = FZ.cfg || FZ_UI.cell;
+  const vol = fzIsVol();
+  const isIn = action === "freeze" || action === "in";     // 冻存 / 入库 = 往格子里放
+  const actionLabel = isIn ? cfg.inLabel : cfg.outLabel;
   const preview = slots.length > 12
     ? slots.slice(0, 12).join("、") + ` … 共 ${slots.length} 格`
     : slots.join("、");
   const sourceOpts = ['<option value="">（不填）</option>'].concat(
     FZ.sources.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`)
   ).join("");
+  const reactOpts = ['<option value="">（不填）</option>'].concat(
+    FZ.reactOpts.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`)
+  ).join("");
 
   openModal({
-    title: `${isFreeze ? "批量冻存" : "批量复苏"} · ${slots.length} 格`,
+    title: `批量${actionLabel} · ${slots.length} 格`,
     wide: true,
     body: `
       <div class="fz-batch-slots">格位：${esc(preview)}</div>
@@ -479,30 +653,43 @@ function fzBatchDialog(action) {
         <div class="fz-row2">
           <div class="field"><label>日期</label>
             <input class="input" type="date" id="fzBDate" value="${fzToday()}"></div>
-          <div class="field"><label>细胞名称${isFreeze ? "" : ' <span style="color:var(--text3);font-weight:400">（可不填）</span>'}</label>
-            <input class="input" id="fzBCell" placeholder="如 A549" maxlength="60"></div>
+          <div class="field"><label>${esc(cfg.itemNoun)}名称${isIn || !vol ? "" : ' <span style="color:var(--text3);font-weight:400">（可不填）</span>'}</label>
+            <input class="input" id="fzBCell" placeholder="${esc(cfg.namePh)}" maxlength="60"></div>
         </div>
         <div class="fz-row2">
-          <div class="field"><label>代次</label>
-            <input class="input" id="fzBPassage" placeholder="如 P3" maxlength="20"></div>
-          <div class="field"><label>来源</label>
+          <div class="field"><label>${esc(cfg.passageLabel)}</label>
+            <input class="input" id="fzBPassage" placeholder="${esc(cfg.passagePh)}" maxlength="20"></div>
+          <div class="field"><label>${vol ? "宿主种属" : "来源"}</label>
             <select class="select" id="fzBSource">${sourceOpts}</select></div>
         </div>
+        ${vol ? `
         <div class="fz-row2">
-          ${isFreeze ? "" : `<div class="field"><label>活率</label>
-            <input class="input" id="fzBViability" placeholder="如 92%" maxlength="20"></div>`}
+          <div class="field"><label>反应种属</label>
+            <select class="select" id="fzBReact">${reactOpts}</select></div>
+          <div class="field"><label>应用（可多选）</label>
+            ${fzMultiHtml("fzBApps", FZ.appOpts, [])}</div>
+        </div>` : ""}
+        <div class="fz-row2">
+          ${vol ? `<div class="field"><label>${isIn ? "入库" : "取用"}体积（μl）</label>
+            <input class="input" id="fzBVolume" type="number" min="0" step="0.1"
+              placeholder="每格${isIn ? "入库" : "取用"}多少 μl" inputmode="decimal"></div>` : ""}
+          ${!isIn && !vol ? `<div class="field"><label>活率</label>
+            <input class="input" id="fzBViability" placeholder="如 92%" maxlength="20"></div>` : ""}
           <div class="field"><label>操作人</label>
             <input class="input" id="fzBPerson" value="${esc(personLabel(state.me))}" maxlength="40"></div>
         </div>
         <div class="field" style="margin-top:12px"><label>说明</label>
           <input class="input" id="fzBNote" placeholder="可不填" maxlength="120"></div>
       </div>
-      <p class="fz-hint">${isFreeze
-        ? "这些格子里已经有管的会自动跳过，不会覆盖原来的记录。"
-        : "本来就是空的格子会自动跳过，不会有副作用。"}</p>`,
+      <p class="fz-hint">${isIn
+        ? `这些格子里已经有${esc(cfg.itemNoun)}的会自动跳过，不会覆盖原来的记录。`
+        : vol
+          ? "格子里剩余体积不够这次取用量的会自动跳过，不会记成负数。"
+          : "本来就是空的格子会自动跳过，不会有副作用。"}</p>`,
     footer: `<button class="btn btn-ghost" data-close>取消</button>
              <button class="btn btn-primary" id="fzBSubmit">写入 ${slots.length} 格</button>`,
     onMount: () => {
+      fzBindMulti($("#modalRoot"));
       const btn = $("#fzBSubmit");
       if (btn) btn.addEventListener("click", () => fzSubmitBatch(action, slots, box.id));
       const cell = $("#fzBCell");
@@ -512,6 +699,8 @@ function fzBatchDialog(action) {
 }
 
 async function fzSubmitBatch(action, slots, boxId) {
+  const cfg = FZ.cfg || FZ_UI.cell;
+  const vol = fzIsVol();
   const payload = {
     box_id: boxId,
     slots,
@@ -524,9 +713,19 @@ async function fzSubmitBatch(action, slots, boxId) {
     person: $("#fzBPerson").value.trim(),
     note: $("#fzBNote").value.trim(),
   };
-  if (action === "freeze" && !payload.cell_name) {
-    toast("冻存要填细胞名称", "error");
+  if (vol) {
+    payload.volume = $("#fzBVolume") ? $("#fzBVolume").value.trim() : "";
+    payload.react_species = $("#fzBReact") ? $("#fzBReact").value : "";
+    payload.applications = fzMultiValue("fzBApps");
+  }
+  if ((action === "freeze" || action === "in") && !payload.cell_name) {
+    toast(`${cfg.inLabel}要填${cfg.itemNoun}名称`, "error");
     $("#fzBCell").focus();
+    return;
+  }
+  if (vol && !(Number(payload.volume) > 0)) {
+    toast("请填写体积（μl）", "error");
+    $("#fzBVolume").focus();
     return;
   }
   const btn = $("#fzBSubmit");
@@ -542,17 +741,25 @@ async function fzSubmitBatch(action, slots, boxId) {
   closeModal();
   FZ.sel = new Set();
   await fzLoad();
-  const added = d.added || [], skipped = d.skipped || [];
-  if (skipped.length) {
-    const txt = skipped.length > 20
-      ? skipped.slice(0, 20).join("、") + ` … 共 ${skipped.length} 格`
-      : skipped.join("、");
-    alertDialog("部分格位已跳过",
-      `<p>已写入 <b>${added.length}</b> 格，跳过 <b>${skipped.length}</b> 格。</p>
-       <p class="fz-hint">跳过的格位：${esc(txt)}</p>
-       <p class="fz-hint">${action === "freeze"
-         ? "这些格子里原本就有管，为免覆盖已跳过；要改请点开那一格单独处理。"
-         : "这些格子原本是空的，没有可复苏的管。"}</p>`);
+  const added = d.added || [], skipped = d.skipped || [], short = d.short || [];
+  if (skipped.length || short.length) {
+    const txt = (list) => list.length > 20
+      ? list.slice(0, 20).join("、") + ` … 共 ${list.length} 格`
+      : list.join("、");
+    const parts = [`<p>已写入 <b>${added.length}</b> 格${
+      skipped.length ? `，跳过 <b>${skipped.length}</b> 格` : ""}${
+      short.length ? `，体积不足 <b>${short.length}</b> 格` : ""}。</p>`];
+    if (skipped.length) {
+      parts.push(`<p class="fz-hint">跳过的格位：${esc(txt(skipped))}</p>
+       <p class="fz-hint">${(action === "freeze" || action === "in")
+         ? `这些格子里原本就有${cfg.itemNoun}，为免覆盖已跳过；要改请点开那一格单独处理。`
+         : `这些格子原本是空的，没有可${cfg.outLabel}的${cfg.itemNoun}。`}</p>`);
+    }
+    if (short.length) {
+      parts.push(`<p class="fz-hint">体积不足：${esc(txt(short))}</p>
+       <p class="fz-hint">这些格子的剩余体积不够本次取用量，已跳过；取用量可以按格单独改小。</p>`);
+    }
+    alertDialog("部分格位已跳过", parts.join(""));
   } else {
     toast(`已写入 ${added.length} 格`);
   }
@@ -588,10 +795,12 @@ function fzBindSearch() {
 
 async function fzDoSearch(kw) {
   const seq = ++FZ.searchSeq;
+  const kind = FZ.kind;
   FZ.searchBusy = true;
   fzRenderSearch();
   try {
-    const d = (await api("/api/freeze/search?q=" + encodeURIComponent(kw))).data;
+    const d = (await api("/api/freeze/search?q=" + encodeURIComponent(kw)
+      + "&kind=" + encodeURIComponent(kind))).data;
     if (seq !== FZ.searchSeq) return;     // 有更新的输入，丢弃这次结果
     FZ.searchItems = d.items || [];
   } catch (e) {
@@ -626,12 +835,14 @@ function fzRenderSearch() {
     res.innerHTML = `<div class="fz-sr-empty">没有找到在库的「${esc(FZ.searchKw)}」</div>`;
     return;
   }
+  const vol = fzIsVol();
   res.innerHTML = `
     <div class="fz-sr-head">找到 <b>${items.length}</b> 个在库格位</div>
     <div class="fz-sr-list">
       ${items.map((it) => `
         <button class="fz-sr" data-gobox="${it.box_id}" data-goslot="${it.slot_no}">
           <span class="fz-sr-cell">${esc(it.cell_name)}</span>
+          ${vol ? `<span class="fz-sr-vol">剩余 <b>${fzVol(it.remaining)}</b> μl</span>` : ""}
           <span class="fz-sr-meta">
             <b>${esc(it.box_name)}</b> · 第 ${it.slot_no} 格${
               it.passage ? " · " + esc(it.passage) : ""}${
@@ -680,9 +891,11 @@ async function fzFetchSlot(boxId, slotNo) {
 /* 纯渲染：算出弹窗的标题 / 主体 / 页脚。
    「打开弹窗」和「就地刷新」共用同一份模板，两处结构才不会走样。 */
 function fzSlotHtml(box, slotNo, events, editEv) {
-  const cur = (box.slots || []).find((s) => s.slot_no === slotNo) || { status: "", cell_name: "" };
+  const cur = (box.slots || []).find((s) => s.slot_no === slotNo) || { status: "", cell_name: "", remaining: 0 };
   const on = cur.status === "stored";
   const canWrite = fzCanEdit();
+  const cfg = FZ.cfg || FZ_UI.cell;
+  const vol = fzIsVol();
   const editing = !!editEv;
   const ev = editEv || {};
 
@@ -692,19 +905,34 @@ function fzSlotHtml(box, slotNo, events, editEv) {
   const actionOpts = (legacyAct
     ? `<option value="${esc(ev.action)}" selected>${esc(ev.action_label || ev.action)}（请改选）</option>`
     : "") + FZ.actions.map((a) => {
+    const inKey = FZ.actions[0] ? FZ.actions[0].key : "freeze";
+    const outKey = FZ.actions[1] ? FZ.actions[1].key : "thaw";
     const dflt = editing
       ? (!legacyAct && a.key === ev.action)
-      : (on ? a.key === "thaw" : a.key === "freeze");
+      : (on ? a.key === outKey : a.key === inKey);
     return `<option value="${esc(a.key)}"${dflt ? " selected" : ""}>${esc(a.label)}</option>`;
   }).join("");
+  // 抗体库：新建「取用」时，宿主 / 反应种属 / 应用 / 批号默认沿用该格最近一条「入库」，
+  // 一支抗体取用几十次也不用每次重选（要改照样能改）。
+  const base = (vol && !editing) ? (events.find((e) => e.action === "in") || {}) : {};
   const sourceOpts = ['<option value="">（不填）</option>'].concat(
-    FZ.sources.map((s) => `<option value="${esc(s.key)}"${s.key === (ev.source || "") ? " selected" : ""}>${esc(s.label)}</option>`)
+    FZ.sources.map((s) => `<option value="${esc(s.key)}"${
+      s.key === (ev.source || base.source || "") ? " selected" : ""}>${esc(s.label)}</option>`)
   ).join("");
+  const reactSel = (ev.react_species && ev.react_species.length
+    ? ev.react_species : (base.react_species || []));
+  const reactOpts = ['<option value="">（不填）</option>'].concat(
+    FZ.reactOpts.map((s) => `<option value="${esc(s.key)}"${
+      s.key === (reactSel[0] || "") ? " selected" : ""}>${esc(s.label)}</option>`)
+  ).join("");
+  const appsSel = ev.applications && ev.applications.length
+    ? ev.applications : (base.applications || []);
 
   const body = `
     <div class="fz-slot-head">
       <span class="fz-flag${on ? " on" : ""}">${on ? "在库" : "空闲"}</span>
       ${on && cur.cell_name ? `<span class="fz-slot-cell">${esc(cur.cell_name)}</span>` : ""}
+      ${vol ? `<span class="fz-slot-rem${on ? " on" : ""}">剩余 <b>${fzVol(cur.remaining)}</b> μl</span>` : ""}
       ${editing ? '<span class="fz-editing">正在修改一条记录</span>' : ""}
       <span class="fz-slot-tip">共 ${events.length} 条记录</span>
     </div>
@@ -718,20 +946,35 @@ function fzSlotHtml(box, slotNo, events, editEv) {
           <input class="input" type="date" id="fzEvDate" value="${esc(ev.date || fzToday())}"></div>
       </div>
       <div class="fz-row2">
-        <div class="field"><label>细胞名称</label>
+        <div class="field"><label>${esc(cfg.itemNoun)}名称</label>
           <input class="input" id="fzEvCell" value="${esc(editing ? ev.cell_name : cur.cell_name)}"
-            placeholder="如 HeLa" maxlength="60"></div>
-        <div class="field"><label>代次</label>
-          <input class="input" id="fzEvPassage" value="${esc(ev.passage || "")}"
-            placeholder="如 P3" maxlength="20"></div>
+            placeholder="${esc(cfg.namePh)}" maxlength="60"></div>
+        <div class="field"><label>${esc(cfg.passageLabel)}</label>
+          <input class="input" id="fzEvPassage" value="${esc(ev.passage || base.passage || "")}"
+            placeholder="${esc(cfg.passagePh)}" maxlength="20"></div>
       </div>
+      ${vol ? `
+      <div class="fz-row2">
+        <div class="field"><label>宿主种属</label>
+          <select class="select" id="fzEvSource">${sourceOpts}</select></div>
+        <div class="field"><label>反应种属</label>
+          <select class="select" id="fzEvReact">${reactOpts}</select></div>
+      </div>
+      <div class="fz-row2">
+        <div class="field"><label>应用（可多选）</label>
+          ${fzMultiHtml("fzEvApps", FZ.appOpts, appsSel)}</div>
+        <div class="field"><label>体积（μl）</label>
+          <input class="input" id="fzEvVolume" type="number" min="0" step="0.1" inputmode="decimal"
+            value="${esc(editing ? fzVol(ev.volume) : "")}"
+            placeholder="${on ? `剩余 ${fzVol(cur.remaining)} μl` : "如 100"}"></div>
+      </div>` : `
       <div class="fz-row2">
         <div class="field"><label>来源</label>
           <select class="select" id="fzEvSource">${sourceOpts}</select></div>
         <div class="field"><label>活率（复苏时填）</label>
           <input class="input" id="fzEvViability" value="${esc(ev.viability || "")}"
             placeholder="如 92%" maxlength="20"></div>
-      </div>
+      </div>`}
       <div class="fz-row2">
         <div class="field"><label>操作人</label>
           <input class="input" id="fzEvPerson" value="${esc(editing ? ev.person : personLabel(state.me))}"
@@ -740,10 +983,10 @@ function fzSlotHtml(box, slotNo, events, editEv) {
           <input class="input" id="fzEvNote" value="${esc(ev.note || "")}"
             placeholder="可不填" maxlength="120"></div>
       </div>
-    </div>` : `<div class="fz-hint">只有管理员和「细胞」岗位可以记录存取，当前账号只能查看。</div>`}
+    </div>` : `<div class="fz-hint">${esc(cfg.title)}：当前账号只能查看，不能记录${esc(cfg.inLabel)} / ${esc(cfg.outLabel)}。</div>`}
 
     <div class="fz-hist">
-      <h4>存取记录</h4>
+      <h4>${vol ? "入库 / 取用记录" : "存取记录"}</h4>
       ${fzEventsHtml(events, canWrite)}
     </div>`;
 
@@ -766,6 +1009,7 @@ function fzBindSlot(boxId, slotNo, events, editEv) {
     modal.dataset.fzbox = String(boxId);
     modal.dataset.fzslot = String(slotNo);
   }
+  fzBindMulti(root);       // 应用多选下拉（就地刷新后节点会换，得重新绑）
   const save = root.querySelector("#fzEvSave");
   if (save) save.addEventListener("click", () => fzSubmitEvent(boxId, slotNo, editEv));
   const cancel = root.querySelector("#fzEvCancel");
@@ -836,6 +1080,20 @@ function fzEventsHtml(events, canWrite) {
   if (!events.length) {
     return `<div class="fz-hist-empty">这一格还没有存取记录</div>`;
   }
+  const vol = fzIsVol();
+  // 抗体库：倒序列表里每条都标上「这一笔之后还剩多少」。
+  // 先按时间正序累计，再把结果映射回原来的倒序展示，省得把整段逻辑写两遍。
+  let running = null;
+  if (vol) {
+    running = new Map();
+    let r = 0;
+    [...events].reverse().forEach((e) => {
+      const v = Number(e.volume || 0);
+      if (e.action === "in") r += v;
+      else if (e.action === "out") r -= v;
+      running.set(e.id, Math.max(Number(r.toFixed(2)), 0));
+    });
+  }
   return `<div class="fz-hist-list">${events.map((e) => `
     <div class="fz-hist-item">
       <span class="fz-tag ${FZ_TAG_CLASS[e.action] || ""}">${esc(e.action_label)}</span>
@@ -845,6 +1103,13 @@ function fzEventsHtml(events, canWrite) {
           ${e.cell_name ? ` · ${esc(e.cell_name)}` : ""}
           ${e.passage ? ` · ${esc(e.passage)}` : ""}
           ${e.source_label ? `<span class="fz-src">${esc(e.source_label)}</span>` : ""}
+          ${vol && e.react_labels && e.react_labels.length
+            ? `<span class="fz-src">反应 ${esc(e.react_labels.join("、"))}</span>` : ""}
+          ${vol && e.application_labels && e.application_labels.length
+            ? `<span class="fz-src">${esc(e.application_labels.join(" / "))}</span>` : ""}
+          ${vol && e.volume ? `<span class="fz-vol-delta ${e.action === "out" ? "out" : "in"}">${
+            e.action === "out" ? "−" : "+"}${fzVol(e.volume)} μl</span>` : ""}
+          ${vol && running ? `<span class="fz-hist-rem">余 ${fzVol(running.get(e.id))} μl</span>` : ""}
           ${e.viability ? `<span class="fz-hist-muted">· 活率 ${esc(e.viability)}</span>` : ""}
         </div>
         <div class="fz-hist-sub">${esc(e.person || "—")}${e.note ? ` · ${esc(e.note)}` : ""}</div>
@@ -861,6 +1126,8 @@ function fzEventsHtml(events, canWrite) {
 }
 
 async function fzSubmitEvent(boxId, slotNo, editEv = null) {
+  const cfg = FZ.cfg || FZ_UI.cell;
+  const vol = fzIsVol();
   const action = $("#fzEvAction").value;
   const payload = {
     action,
@@ -868,17 +1135,28 @@ async function fzSubmitEvent(boxId, slotNo, editEv = null) {
     cell_name: $("#fzEvCell").value.trim(),
     passage: $("#fzEvPassage").value.trim(),
     source: $("#fzEvSource").value,
-    viability: $("#fzEvViability").value.trim(),
+    viability: $("#fzEvViability") ? $("#fzEvViability").value.trim() : "",
     person: $("#fzEvPerson").value.trim(),
     note: $("#fzEvNote").value.trim(),
   };
+  if (vol) {
+    payload.volume = $("#fzEvVolume") ? $("#fzEvVolume").value.trim() : "";
+    payload.react_species = $("#fzEvReact") ? $("#fzEvReact").value : "";
+    payload.applications = fzMultiValue("fzEvApps");
+  }
   if (!FZ.actions.some((a) => a.key === action)) {
-    toast("「取用 / 废弃」已停用，请改选冻存或复苏", "error");
+    toast(`这个动作已停用，请改选${cfg.inLabel}或${cfg.outLabel}`, "error");
     return;
   }
-  if (action === "freeze" && !payload.cell_name) {
-    toast("冻存要填细胞名称", "error");
+  const inKey = FZ.actions[0] ? FZ.actions[0].key : "";
+  if (action === inKey && !payload.cell_name) {
+    toast(`${cfg.inLabel}要填${cfg.itemNoun}名称`, "error");
     $("#fzEvCell").focus();
+    return;
+  }
+  if (vol && !(Number(payload.volume) > 0)) {
+    toast("请填写体积（μl）", "error");
+    if ($("#fzEvVolume")) $("#fzEvVolume").focus();
     return;
   }
   const btn = $("#fzEvSave");
@@ -914,8 +1192,9 @@ function fzDeleteEvent(eid, boxId, slotNo) {
 
 /* ------------------------------------------------ 盒子管理 */
 function fzNewBoxDialog() {
+  const cfg = FZ.cfg || FZ_UI.cell;
   openModal({
-    title: "新建冻存盒子",
+    title: `新建${cfg.boxNoun}`,
     body: `
       <div class="field"><label>盒子名称</label>
         <input class="input" id="fzBoxName" placeholder="留空自动命名（盒子 N）" maxlength="40"></div>
@@ -925,9 +1204,10 @@ function fzNewBoxDialog() {
         <div class="field"><label>列数</label>
           <input class="input" id="fzBoxCols" type="number" min="1" max="30" value="9"></div>
       </div>
-      <div class="field" style="margin-top:12px"><label>液氮罐（可选）</label>
-        <input class="input" id="fzBoxTank" placeholder="例如 1 号罐" maxlength="40"></div>
-      <p class="fz-hint">默认 9×9 ＝ 81 格，格位编号从 1 开始，按行从左到右。</p>`,
+      <div class="field" style="margin-top:12px"><label>${esc(cfg.tankLabel)}</label>
+        <input class="input" id="fzBoxTank" placeholder="${esc(cfg.tankPh)}" maxlength="40"></div>
+      <p class="fz-hint">默认 9×9 ＝ 81 格，格位编号从 1 开始，按行从左到右。${
+        fzIsVol() ? "格子上直接显示每支抗体的剩余体积（μl）。" : ""}</p>`,
     footer: `<button class="btn btn-ghost" data-close>取消</button>
              <button class="btn btn-primary" id="fzBoxCreate">创建</button>`,
     onMount: () => {
@@ -941,6 +1221,7 @@ function fzNewBoxDialog() {
 
 async function fzDoCreateBox() {
   const payload = {
+    kind: FZ.kind,
     name: $("#fzBoxName").value.trim(),
     n_rows: Number($("#fzBoxRows").value || 9),
     n_cols: Number($("#fzBoxCols").value || 9),
@@ -988,7 +1269,8 @@ function fzRenameDialog(box) {
 }
 
 function fzDeleteBox(box) {
-  if (!confirm(`确定删除「${box.name}」？\n\n这个盒子里的 ${box.used} 条在库记录和全部存取流水都会一起删掉，无法恢复。`)) return;
+  const cfg = FZ.cfg || FZ_UI.cell;
+  if (!confirm(`确定删除「${box.name}」？\n\n这个盒子里的 ${box.used} 条在库${cfg.itemNoun}记录和全部存取流水都会一起删掉，无法恢复。`)) return;
   api(`/api/freeze/boxes/${box.id}`, { method: "DELETE" })
     .then(async () => {
       if (FZ.active === box.id) { FZ.active = 0; FZ.sel = new Set(); }

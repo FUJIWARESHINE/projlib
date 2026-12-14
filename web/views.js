@@ -2382,7 +2382,8 @@ function rolePlatformFields(role, platform, canAudit, canAdd) {
           </label>`).join("")}
       </div>
       <div class="hint" style="margin-top:8px">勾多个 = 该账号同时负责多个平台（如「细胞 + 分子」）。
-        运营 / 设计为只读岗位，不能填任何板块。细胞冻存模块只有管理员和含「细胞」的账号能编辑。</div>
+        运营 / 设计为只读岗位，不能填任何板块。细胞冻存只有管理员和含「细胞」的账号能编辑；
+        抗体库管理员和细胞 / 分子 / 病理 都能编辑。</div>
     </div>
     <div class="field" id="auditField" style="margin-top:12px${role === "admin" ? ";display:none" : ""}">
       <label style="display:flex;align-items:flex-start;gap:9px;cursor:pointer">

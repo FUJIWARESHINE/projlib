@@ -410,3 +410,27 @@ def can_edit_freeze(user) -> bool:
     if is_admin(user):
         return True
     return "cell" in user_platforms(user)
+
+
+# 抗体库（2026-12-14）可写的岗位：细胞 / 分子 / 病理。
+# ★ 动物岗不在里面 —— 用户明确点名的是这三个（管理员恒可）。
+AB_WRITE_PLATFORMS = ("cell", "mol", "path")
+
+
+def can_edit_ab(user) -> bool:
+    """抗体库的写入权限（与细胞冻存**不同**：细胞 / 分子 / 病理 都能写）。
+
+    - 管理员：可写
+    - 普通账号：岗位里含 cell / mol / path 任一即可
+    - 动物 / 运营 / 设计：只能看（删除盒子仍限管理员）
+    """
+    if not user:
+        return False
+    if is_admin(user):
+        return True
+    return bool({"cell", "mol", "path"} & set(user_platforms(user)))
+
+
+def can_edit_lib(user, kind: str) -> bool:
+    """按库种类分派写权限（cell=细胞冻存 / ab=抗体库）。"""
+    return can_edit_ab(user) if str(kind or "") == "ab" else can_edit_freeze(user)

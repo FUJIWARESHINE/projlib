@@ -1453,46 +1453,75 @@ def api_worklog_summary(query, _b, ctx):
     return ok(db.worklog_summary(uid, year, month))
 
 
-# ================================================================ 细胞冻存
+# ================================================================ 细胞冻存 / 抗体库
 # 模型：一个盒子 = 一组 n_rows×n_cols 格位（默认 9×9＝81）；点格子看它的存取流水。
-# 写操作统一过 _need_freeze_write（只读岗位挡在外面），删盒子仅管理员。
-def _need_freeze_write(ctx):
+# 两类库共用同一套表（freeze_boxes.kind），写权限**分开判**：
+#   细胞冻存 = 管理员 + 细胞岗；抗体库 = 管理员 + 细胞/分子/病理岗。
+# 删盒子两类都只有管理员能做。
+def _need_lib_write(ctx, kind="cell"):
     """写操作前的权限闸：不允许写就返回错误 payload，可写返回 None。
 
-    口径见 auth.can_edit_freeze —— 管理员 + 岗位含「细胞」。
-    注意提示语别写成「只读岗位」：分子 / 病理 / 动物 并不是只读岗，
-    他们只是没有冻存模块的写权限。
+    口径见 auth.can_edit_lib。注意提示语别写成「只读岗位」：
+    分子 / 病理 / 动物 并不是只读岗，只是没有对应库的写权限。
     """
     user = (ctx or {}).get("user") or {}
-    if not auth.can_edit_freeze(user):
-        return fail("只有管理员和「细胞」岗位可以修改冻存记录", 403)
-    return None
+    if auth.can_edit_lib(user, kind):
+        return None
+    if kind == "ab":
+        return fail("只有管理员和细胞 / 分子 / 病理岗位可以修改抗体库", 403)
+    return fail("只有管理员和「细胞」岗位可以修改冻存记录", 403)
 
 
-def api_freeze_boxes(_q, _b):
+def _lib_meta(kind: str) -> dict:
+    meta = dict(db.FREEZE_KINDS[kind])
+    meta["kind"] = kind
+    meta["volume"] = kind == "ab"
+    meta["actions"] = [{"key": k, "label": v} for k, v in meta["actions"]]
+    meta["colors"] = list(db.FREEZE_BOX_COLORS)
+    return meta
+
+
+def api_freeze_boxes(query, _b):
+    """某类库的全部盒子。query: kind=cell|ab（缺省 cell，老前端行为不变）。"""
+    try:
+        kind = db.freeze_kind(query.get("kind", ["cell"])[0])
+    except ValueError as exc:
+        return fail(str(exc), 400)
     return ok({
-        "boxes": db.list_freeze_boxes(),
-        "summary": db.freeze_summary(),
-        "actions": [{"key": k, "label": v} for k, v in db.FREEZE_ACTIONS],
-        "sources": [{"key": k, "label": v} for k, v in db.FREEZE_SOURCES],
+        "kind": kind,
+        "meta": _lib_meta(kind),
+        "boxes": db.list_freeze_boxes(kind),
+        "summary": db.freeze_summary(kind),
+        "actions": _lib_meta(kind)["actions"],
+        # 来源：细胞=人源/大鼠源…；抗体=宿主种属 Goat/Rabbit/Mouse/Rat/Human
+        "sources": [{"key": k, "label": v} for k, v in db.SOURCES_BY_KIND[kind]],
+        "react_species": [{"key": k, "label": v} for k, v in db.AB_REACT_SPECIES],
+        "applications": [{"key": k, "label": v} for k, v in db.AB_APPLICATIONS],
     })
 
 
 def api_freeze_create_box(_q, body, ctx):
-    deny = _need_freeze_write(ctx)
+    try:
+        kind = db.freeze_kind(body.get("kind"))
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    deny = _need_lib_write(ctx, kind)
     if deny:
         return deny
     try:
         box = db.create_freeze_box(body.get("name") or "", body.get("n_rows") or 9,
                                    body.get("n_cols") or 9, body.get("tank") or "",
-                                   body.get("note") or "")
+                                   body.get("note") or "", kind)
     except ValueError as exc:
         return fail(str(exc), 400)
     return ok({"box": box})
 
 
 def api_freeze_update_box(_q, body, bid, ctx):
-    deny = _need_freeze_write(ctx)
+    kind = db.freeze_box_kind(bid)
+    if not kind:
+        return fail("盒子不存在", 404)
+    deny = _need_lib_write(ctx, kind)
     if deny:
         return deny
     try:
@@ -1505,7 +1534,10 @@ def api_freeze_update_box(_q, body, bid, ctx):
 
 
 def api_freeze_delete_box(_q, _b, bid, ctx):
-    deny = _need_freeze_write(ctx)
+    kind = db.freeze_box_kind(bid)
+    if not kind:
+        return fail("盒子不存在", 404)
+    deny = _need_lib_write(ctx, kind)
     if deny:
         return deny
     if not auth.is_admin((ctx or {}).get("user") or {}):
@@ -1536,7 +1568,14 @@ def api_freeze_events(query, _b):
 
 
 def api_freeze_add_event(_q, body, ctx):
-    deny = _need_freeze_write(ctx)
+    try:
+        bid = int(body.get("box_id") or 0)
+    except (TypeError, ValueError):
+        return fail("盒子编号不合法", 400)
+    kind = db.freeze_box_kind(bid)
+    if kind is None:
+        return fail("盒子不存在", 404)
+    deny = _need_lib_write(ctx, kind)
     if deny:
         return deny
     try:
@@ -1548,7 +1587,10 @@ def api_freeze_add_event(_q, body, ctx):
 
 def api_freeze_update_event(_q, body, eid, ctx):
     """改一条存取记录。盒子/格位不允许改（挪位置就重新记一条），改完后端会重算格位状态。"""
-    deny = _need_freeze_write(ctx)
+    kind = db.freeze_event_kind(eid)
+    if kind is None:
+        return fail("记录不存在", 404)
+    deny = _need_lib_write(ctx, kind)
     if deny:
         return deny
     try:
@@ -1561,7 +1603,10 @@ def api_freeze_update_event(_q, body, eid, ctx):
 
 
 def api_freeze_delete_event(_q, _b, eid, ctx):
-    deny = _need_freeze_write(ctx)
+    kind = db.freeze_event_kind(eid)
+    if kind is None:
+        return fail("记录不存在", 404)
+    deny = _need_lib_write(ctx, kind)
     if deny:
         return deny
     if not db.delete_freeze_event(eid):
@@ -1570,15 +1615,26 @@ def api_freeze_delete_event(_q, _b, eid, ctx):
 
 
 def api_freeze_search(query, _b):
-    """按细胞名搜在库格位（跨盒子）。只读接口，所有登录用户都能用。"""
+    """按细胞名 / 抗体名搜在库格位（跨盒子）。只读接口，所有登录用户都能用。"""
     q = query.get("q", [""])[0]
-    items = db.search_freeze_cells(q)
-    return ok({"items": items, "count": len(items), "keyword": q.strip()})
+    try:
+        kind = db.freeze_kind(query.get("kind", ["cell"])[0])
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    items = db.search_freeze_cells(q, kind=kind)
+    return ok({"items": items, "count": len(items), "keyword": q.strip(), "kind": kind})
 
 
 def api_freeze_batch(_q, body, ctx):
-    """批量冻存 / 复苏：一次给选中的多个格位写同一条记录。"""
-    deny = _need_freeze_write(ctx)
+    """批量冻存 / 复苏 / 入库 / 取用：一次给选中的多个格位写同一条记录。"""
+    try:
+        bid = int(body.get("box_id") or 0)
+    except (TypeError, ValueError):
+        return fail("盒子编号不合法", 400)
+    kind = db.freeze_box_kind(bid)
+    if kind is None:
+        return fail("盒子不存在", 404)
+    deny = _need_lib_write(ctx, kind)
     if deny:
         return deny
     try:
