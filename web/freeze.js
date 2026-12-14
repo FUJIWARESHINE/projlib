@@ -479,8 +479,12 @@ function fzBindGrid(box) {
     const bf = $("#fzSelFreeze");
     const bt = $("#fzSelThaw");
     const bc = $("#fzSelClear");
-    if (bf) bf.addEventListener("click", () => fzBatchDialog("freeze"));
-    if (bt) bt.addEventListener("click", () => fzBatchDialog("thaw"));
+    // ⚠️ 动作 key 必须跟着库种类走：细胞是 freeze/thaw，抗体是 in/out。
+    //    以前这里硬编码 freeze/thaw，抗体库点「批量取用」会被后端当成非法动作。
+    const inAct = (FZ.actions[0] || {}).key || "freeze";
+    const outAct = (FZ.actions[1] || {}).key || "thaw";
+    if (bf) bf.addEventListener("click", () => fzBatchDialog(inAct));
+    if (bt) bt.addEventListener("click", () => fzBatchDialog(outAct));
     if (bc) bc.addEventListener("click", () => {
       FZ.sel = new Set();
       fzPaintSel();
@@ -640,9 +644,6 @@ function fzBatchDialog(action) {
   const sourceOpts = ['<option value="">（不填）</option>'].concat(
     FZ.sources.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`)
   ).join("");
-  const reactOpts = ['<option value="">（不填）</option>'].concat(
-    FZ.reactOpts.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`)
-  ).join("");
 
   openModal({
     title: `批量${actionLabel} · ${slots.length} 格`,
@@ -664,8 +665,8 @@ function fzBatchDialog(action) {
         </div>
         ${vol ? `
         <div class="fz-row2">
-          <div class="field"><label>反应种属</label>
-            <select class="select" id="fzBReact">${reactOpts}</select></div>
+          <div class="field"><label>反应种属（可多选）</label>
+            ${fzMultiHtml("fzBReact", FZ.reactOpts, [])}</div>
           <div class="field"><label>应用（可多选）</label>
             ${fzMultiHtml("fzBApps", FZ.appOpts, [])}</div>
         </div>` : ""}
@@ -715,7 +716,7 @@ async function fzSubmitBatch(action, slots, boxId) {
   };
   if (vol) {
     payload.volume = $("#fzBVolume") ? $("#fzBVolume").value.trim() : "";
-    payload.react_species = $("#fzBReact") ? $("#fzBReact").value : "";
+    payload.react_species = fzMultiValue("fzBReact");
     payload.applications = fzMultiValue("fzBApps");
   }
   if ((action === "freeze" || action === "in") && !payload.cell_name) {
@@ -921,10 +922,6 @@ function fzSlotHtml(box, slotNo, events, editEv) {
   ).join("");
   const reactSel = (ev.react_species && ev.react_species.length
     ? ev.react_species : (base.react_species || []));
-  const reactOpts = ['<option value="">（不填）</option>'].concat(
-    FZ.reactOpts.map((s) => `<option value="${esc(s.key)}"${
-      s.key === (reactSel[0] || "") ? " selected" : ""}>${esc(s.label)}</option>`)
-  ).join("");
   const appsSel = ev.applications && ev.applications.length
     ? ev.applications : (base.applications || []);
 
@@ -957,8 +954,8 @@ function fzSlotHtml(box, slotNo, events, editEv) {
       <div class="fz-row2">
         <div class="field"><label>宿主种属</label>
           <select class="select" id="fzEvSource">${sourceOpts}</select></div>
-        <div class="field"><label>反应种属</label>
-          <select class="select" id="fzEvReact">${reactOpts}</select></div>
+        <div class="field"><label>反应种属（可多选）</label>
+          ${fzMultiHtml("fzEvReact", FZ.reactOpts, reactSel)}</div>
       </div>
       <div class="fz-row2">
         <div class="field"><label>应用（可多选）</label>
@@ -1141,7 +1138,7 @@ async function fzSubmitEvent(boxId, slotNo, editEv = null) {
   };
   if (vol) {
     payload.volume = $("#fzEvVolume") ? $("#fzEvVolume").value.trim() : "";
-    payload.react_species = $("#fzEvReact") ? $("#fzEvReact").value : "";
+    payload.react_species = fzMultiValue("fzEvReact");
     payload.applications = fzMultiValue("fzEvApps");
   }
   if (!FZ.actions.some((a) => a.key === action)) {

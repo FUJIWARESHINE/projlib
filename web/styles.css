@@ -2711,7 +2711,9 @@ td.bk-ops { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; }
   border-radius: var(--radius-sm);
   background: var(--panel-solid);
   box-shadow: var(--shadow);
-  z-index: 40;
+  /* ⚠️ 必须高于盒子卡片的 40（.fz-acc > .fz-box）：同为 40 时卡片在 DOM 后面，
+     会把结果面板盖住，看着能点、其实点不动（点击落到卡片头上）。 */
+  z-index: 60;
 }
 .fz-search-res[hidden] { display: none; }
 html[data-theme="dark"] .fz-search-res { border-color: var(--border); }

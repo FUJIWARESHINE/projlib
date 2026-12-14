@@ -2578,8 +2578,10 @@ def _freeze_event_public(row, kind: str = "cell") -> dict:
     act = d.get("action") or ""
     src = d.get("source") or ""
     k = freeze_kind(kind)
-    react = [x for x in str(d.get("react_species") or "").split(",") if x]
-    apps = [x for x in str(d.get("applications") or "").split(",") if x]
+    react = _sort_keys([x for x in str(d.get("react_species") or "").split(",") if x],
+                       AB_REACT_LABEL)
+    apps = _sort_keys([x for x in str(d.get("applications") or "").split(",") if x],
+                      AB_APP_LABEL)
     return {
         "id": d["id"],
         "box_id": d["box_id"],
@@ -2770,7 +2772,11 @@ def search_freeze_cells(keyword: str, limit: int = 200, kind: str = "cell") -> l
     kw = (keyword or "").strip()
     if not kw:
         return []
-    like = f"%{kw}%"
+    # ⚠️ LIKE 里 % 和 _ 是通配符：用户随手输入一个「_」会把整库都捞出来。
+    #    这里转义成字面量（ESCAPE '\'），同时不影响大小写不敏感匹配
+    #    —— SQLite 的 LIKE 对 ASCII 本来就忽略大小写，GAPDH / gapdh / Gapdh 都能命中。
+    esc = kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    like = f"%{esc}%"
     sql = (
         "SELECT s.box_id, s.slot_no, s.cell_name, s.remaining, b.name AS box_name, b.tank, "
         "  (SELECT e.passage FROM freeze_events e WHERE e.box_id=s.box_id "
@@ -2780,12 +2786,33 @@ def search_freeze_cells(keyword: str, limit: int = 200, kind: str = "cell") -> l
         "  (SELECT e.ev_date FROM freeze_events e WHERE e.box_id=s.box_id "
         "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS ev_date "
         "FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
-        "WHERE b.kind=? AND s.status='stored' AND s.cell_name LIKE ? "
+        "WHERE b.kind=? AND s.status='stored' AND s.cell_name LIKE ? ESCAPE '\\' "
         "ORDER BY b.sort, b.id, s.slot_no LIMIT ?"
     )
     with tx() as conn:
         rows = conn.execute(sql, (first_act, first_act, first_act, k, like,
                                   int(limit or 200))).fetchall()
+        # ★ Unicode 兜底：SQLite 的 LIKE 只对 ASCII 忽略大小写，
+        #   希腊/西里尔大写（如 Β-actin vs β-actin）折不了，这类关键词会 0 命中。
+        #   只在「LIKE 一条都没搜到」且关键词确实存在大小写差异时才补一轮 Python
+        #   casefold 比对 —— 常规搜索不受影响，大库也不会每次全表扫。
+        if not rows and kw.casefold() != kw:
+            base = conn.execute(
+                "SELECT s.box_id, s.slot_no, s.cell_name, s.remaining, b.name AS box_name, "
+                "b.tank, "
+                "  (SELECT e.passage FROM freeze_events e WHERE e.box_id=s.box_id "
+                "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS passage, "
+                "  (SELECT e.source  FROM freeze_events e WHERE e.box_id=s.box_id "
+                "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS source, "
+                "  (SELECT e.ev_date FROM freeze_events e WHERE e.box_id=s.box_id "
+                "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS ev_date "
+                "FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
+                "WHERE b.kind=? AND s.status='stored' "
+                "ORDER BY b.sort, b.id, s.slot_no", (first_act, first_act, first_act, k)
+            ).fetchall()
+            needle = kw.casefold()
+            rows = [r for r in base
+                    if needle in (r["cell_name"] or "").casefold()][:int(limit or 200)]
     out = []
     for r in rows:
         src = r["source"] or ""
@@ -2933,6 +2960,18 @@ def _norm_multi(value, labels: dict, what: str) -> list:
 
 def _join_keys(keys: list) -> str:
     return ",".join(keys or [])
+
+
+def _sort_keys(keys: list, labels: dict) -> list:
+    """把多选键按**选项定义顺序**排一下（只影响显示，不改库里的存储顺序）。
+
+    多选控件是按选项顺序勾的，存库时也是那个顺序；但如果先勾 Human 再勾 Mouse，
+    存的顺序就跟着点击顺序走。让接口统一按 Rabbit/Mouse/Rat/Human、
+    IHC/Flow Cyt/WB/ICC-IF 的固定顺序返回，界面上「表单里的已选」和
+    「流水里的反应 Mouse、Rat、Human」就不会对不上。
+    """
+    order = {k: i for i, k in enumerate(labels.keys())}
+    return sorted(keys or [], key=lambda k: (order.get(k, len(order)), k))
 
 
 def _recalc_slot(conn, box_id: int, slot_no: int, kind: str | None = None) -> None:
