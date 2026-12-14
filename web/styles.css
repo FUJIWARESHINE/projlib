@@ -2654,7 +2654,9 @@ td.bk-ops { display: flex; gap: 6px; align-items: center; flex-wrap: nowrap; }
    ========================================================================= */
 /* 页面铺满可用宽度（2026-12-11：原来收窄到 720px，右边一半全空着，
    也不会跟着窗口变；现在跟主体内容一样吃满，网格列宽自适应 */
-.fz-page { width: 100%; }
+/* 底部留白：搜索定位到最后一行的格子时，得有多余滚动空间才能把它滚到视野中间，
+   否则只能贴着屏幕最下沿「露一半」（2026-12-14） */
+.fz-page { width: 100%; padding-bottom: clamp(48px, 12vh, 140px); }
 
 .fz-bar {
   display: flex;
@@ -3118,6 +3120,43 @@ html[data-theme="dark"] .fz-cell.is-sel {
 }
 .fz-cell.is-sel .fz-no { color: var(--primary); }
 html[data-theme="dark"] .fz-cell.is-sel { background: rgba(10, 124, 255, .18); }
+
+/* 搜索跳过来的「聚焦」：那一格顶出来放大 + 一圈往外扩散的光环，2.6 秒后自动回落。
+   ★ overflow 必须放开（格子平时是 hidden，为了让名字被裁在格内），
+     否则放大后描边和光环会被格子自己裁掉，看着像没放大。 */
+.fz-cell.is-focus {
+  overflow: visible;
+  z-index: 6;
+  border-color: var(--primary);
+  background: var(--primary-light);
+  box-shadow: 0 14px 30px -12px rgba(8, 20, 40, .55), 0 0 0 2px var(--primary-light);
+  animation: fzFocusPop 2.4s var(--ease) both;
+}
+.fz-cell.is-focus::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 13px;
+  border: 2px solid var(--primary);
+  pointer-events: none;
+  animation: fzFocusRing 1.5s var(--ease) .05s 2 both;
+}
+.fz-cell.is-focus .fz-no { color: var(--primary); }
+@keyframes fzFocusPop {
+  0%   { transform: scale(1); }
+  14%  { transform: scale(1.3); }
+  72%  { transform: scale(1.3); }
+  100% { transform: scale(1); }
+}
+@keyframes fzFocusRing {
+  0%   { transform: scale(1);   opacity: .85; }
+  100% { transform: scale(1.75); opacity: 0; }
+}
+/* 关掉动效的用户：不放大、不扩散，但描边与底色保留，定位依然看得懂 */
+@media (prefers-reduced-motion: reduce) {
+  .fz-cell.is-focus { animation: none; }
+  .fz-cell.is-focus::after { display: none; }
+}
 
 /* ------------------------------------------------ 横向手风琴
    展开的那一盒是一张大卡，其余盒子折成竖条并排在它右边，整行铺满宽度；

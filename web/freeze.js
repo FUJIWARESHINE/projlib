@@ -37,6 +37,7 @@ const FZ = {
   searchItems: [],
   searchBusy: false,
   searchSeq: 0,
+  focusTimer: 0,       // 定位高亮的收尾定时器（连续点多次只留最后一个）
 };
 
 /* 两类库的界面文案。后端 FREEZE_KINDS 里也有同一份（接口按 kind 返回），
@@ -863,8 +864,29 @@ function fzRenderSearch() {
     if (input) input.value = "";
     fzRenderSearch();
     fzRender();
-    fzOpenSlot(bid, slot);
+    // ★ 不直接弹窗：先让用户「看见」这一格在网格的哪个位置（2026-12-14 用户要求）。
+    //   弹窗一盖就把网格挡住了，反而不知道在哪；点格子再打开详情。
+    fzFocusCell(bid, slot);
   }));
+}
+
+/* 把某一格滚到视野中间并做一次「聚焦放大」，让人一眼知道它在哪个盒子第几位。 */
+function fzFocusCell(bid, slot) {
+  const el = $(`#fzBoxes .fz-cell[data-box="${Number(bid)}"][data-slot="${Number(slot)}"]`);
+  if (!el) return false;
+  el.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+  clearTimeout(FZ.focusTimer);
+  const box = FZ.boxes.find((b) => b.id === Number(bid));
+  toast(`已定位：${box ? box.name : ""} · 第 ${slot} 格`);
+  // 等滚动差不多到位再起动画，否则滚动途中就播完了，等于没看见。
+  // 同一格连点两次也要重播：先摘类、强制重排、再挂上。
+  setTimeout(() => {
+    el.classList.remove("is-focus");
+    void el.offsetWidth;
+    el.classList.add("is-focus");
+  }, 320);
+  FZ.focusTimer = setTimeout(() => el.classList.remove("is-focus"), 320 + 2600);
+  return true;
 }
 
 function fzCloseSearch() {
