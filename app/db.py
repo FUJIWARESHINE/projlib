@@ -562,19 +562,33 @@ def _order_sql(sort: str, direction: str, group: str = "type") -> str:
             f"CASE WHEN ptype='repair' THEN id END DESC, id {direction}")
 
 
+def _completed_sql() -> tuple:
+    """整项已完成的 SQL 条件（与 project_status 同口径）：
+    至少 1 个平台是 ✅，且所有平台都只能是 ✅ 或 "/"（未设计）。
+    空白 / ❌ 都算未完成。返回 (sql, args)。"""
+    any_done = " OR ".join(f"TRIM(COALESCE({c},''))=?" for c in PLATFORM_KEYS)
+    all_settled = " AND ".join(f"TRIM(COALESCE({c},'')) IN (?,?)" for c in PLATFORM_KEYS)
+    args = [ST_DONE] * len(PLATFORM_KEYS) + [ST_NONE, ST_DONE] * len(PLATFORM_KEYS)
+    return f"(({any_done}) AND ({all_settled}))", args
+
+
 def list_projects(ptype: str = "", search: str = "", platform: str = "",
                   status: str = "", page: int = 1, page_size: int = 50,
                   order: str = "asc", sort: str = "code",
                   group: str = "type") -> dict:
     """按条件分页查询项目库。
 
-    status 语义（配合 platform，二者需同时给出）：
-      "✅"        → 该平台已完成
-      "❌"        → 该平台未完成（❌）
-      "/"         → 该平台未设计
-      "undone"    → **未完成（含空白）**：值 ≠ "/" 且 ≠ "✅"
-                     —— 用户视角的「未完成」，与 dashboard 的 undone 口径一致
-      "" / "done" → 不按状态过滤（"" 时）
+    筛选分三层：类型 ptype → 平台 platform → 完成情况 status，后一层在前一层限定内生效：
+      · 选了 platform：只保留**设计了该平台**（值 ≠ "/"）的项目；
+      · status（与是否选平台无关）：
+          platform 已选：
+            "done" / "✅" → 该平台已完成（= ✅）
+            "undone"      → 该平台未完成（含空白：≠ "/" 且 ≠ "✅"）
+            "❌" / "/"    → 旧接口兼容，按该平台单值精确匹配
+          platform 未选：
+            "done" / "✅" → 整项已完成（编号后带「已完成」标签的项目）
+            "undone"      → 整项未完成（没有「已完成」标签的项目）
+        整项完成口径与 project_status 一致：至少设计 1 个平台，且参与的平台全部 ✅。
     """
     where, args = [], []
     if ptype:
@@ -585,19 +599,32 @@ def list_projects(ptype: str = "", search: str = "", platform: str = "",
         where.append("(code LIKE ? OR name LIKE ? OR extra LIKE ? OR COALESCE(sales,'') LIKE ?)")
         like = f"%{search}%"
         args += [like, like, like, like]
-    if platform and status:
-        col_map = {"cell": "cell", "mol": "mol", "path": "path", "animal": "animal"}
-        c = col_map.get(platform)
-        if c:
-            if status == "undone":
-                # 未完成（含空白）：设计了该平台（≠ "/"）但没打 ✅
-                where.append(f"COALESCE({c},'') <> ?")
-                args.append(ST_NONE)
-                where.append(f"COALESCE({c},'') <> ?")
-                args.append(ST_DONE)
-            else:
-                where.append(f"COALESCE({c},'')=?")
-                args.append(status)
+    col = platform if platform in PLATFORM_KEYS else ""
+    if col and status == ST_NONE:
+        # 旧接口兼容：只看「该平台未设计」，不能再叠加 <> "/" 否则永远为空
+        where.append(f"TRIM(COALESCE({col},''))=?")
+        args.append(ST_NONE)
+    elif col:
+        # 平台层：只留设计了该平台的项目（空白 = 设计了未完成，仍算设计了）
+        where.append(f"TRIM(COALESCE({col},''))<>?")
+        args.append(ST_NONE)
+        if status == "undone":
+            where.append(f"TRIM(COALESCE({col},''))<>?")
+            args.append(ST_DONE)
+        elif status in ("done", ST_DONE):
+            where.append(f"TRIM(COALESCE({col},''))=?")
+            args.append(ST_DONE)
+        elif status == ST_UNDONE:
+            where.append(f"TRIM(COALESCE({col},''))=?")
+            args.append(status)
+    elif status in ("done", ST_DONE):
+        sql, a = _completed_sql()
+        where.append(sql)
+        args += a
+    elif status == "undone":
+        sql, a = _completed_sql()
+        where.append(f"NOT {sql}")
+        args += a
     sql_where = ("WHERE " + " AND ".join(where)) if where else ""
     # 排序：默认按类型分组 + 编号（A99 < A100，符合项目库直觉）；
     # sort="created" 按加入日期（入库时间）、sort="src" 按源表录入顺序；

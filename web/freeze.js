@@ -776,6 +776,7 @@ function fzBindSearch() {
   input.addEventListener("input", () => {
     const kw = input.value.trim();
     FZ.searchKw = kw;
+    if (clear) clear.hidden = !kw;      // 清空按钮跟手出现，不等防抖结束
     clearTimeout(timer);
     if (!kw) {
       FZ.searchItems = [];
@@ -786,6 +787,9 @@ function fzBindSearch() {
   });
   input.addEventListener("focus", () => { if (FZ.searchKw) fzRenderSearch(); });
   if (clear) clear.addEventListener("click", () => {
+    clearTimeout(timer);                // 防抖中的搜索别再发出去
+    FZ.searchSeq++;                     // 丢弃已发出但还没回来的结果
+    FZ.searchBusy = false;
     input.value = "";
     FZ.searchKw = "";
     FZ.searchItems = [];

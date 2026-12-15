@@ -346,6 +346,7 @@ VIEWS.browse = async (root) => {
         <div class="search-box" style="width:260px">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
           <input class="input" id="q" placeholder="搜索编号 / 项目名" value="${esc(B.search)}">
+          <button class="search-clear" id="qClear" type="button" hidden title="清空搜索" aria-label="清空搜索">×</button>
         </div>
         <select class="select" id="typeSel" style="width:150px">
           <option value="">全部类型</option>
@@ -354,12 +355,10 @@ VIEWS.browse = async (root) => {
         <select class="select" id="platSel" style="width:140px">
           ${platOpts.map(([v, l]) => `<option value="${v}"${(B.platform || "") === v ? " selected" : ""}>${l}</option>`).join("")}
         </select>
-        <select class="select" id="stSel" style="width:170px">
-          <option value="">（选平台后生效）</option>
-          <option value="undone">未完成（含未填）</option>
-          <option value="✅">仅已完成</option>
-          <option value="❌">仅标记未完成</option>
-          <option value="/">仅未设计</option>
+        <select class="select" id="stSel" style="width:140px" title="完成情况（已选类型 / 平台时在该范围内继续筛选）">
+          <option value="">全部状态</option>
+          <option value="done">已完成</option>
+          <option value="undone">未完成</option>
         </select>
         <select class="select" id="grpSel" style="width:132px" title="是否先按类型分组再排序">
           <option value="type"${(B.group || "type") === "type" ? " selected" : ""}>按类型分组</option>
@@ -525,6 +524,7 @@ VIEWS.browse = async (root) => {
   }
 
   $("#q").addEventListener("input", debounce((e) => { B.search = e.target.value; B.page = 1; load(); }, 320));
+  bindSearchClear($("#q"), $("#qClear"));
   $("#typeSel").addEventListener("change", (e) => { B.ptype = e.target.value; B.page = 1; load(); });
   $("#platSel").addEventListener("change", () => { B.page = 1; load(); });
   $("#stSel").addEventListener("change", () => { B.page = 1; load(); });
@@ -3012,7 +3012,10 @@ VIEWS.worklog = async (root) => {
           <h3>我的日志 <span class="wl-count" id="wlCount"></span></h3>
           <div class="wl-list-actions">
             <select class="select" id="wlMonthSel" style="width:140px"></select>
-            <input class="input" id="wlSearch" placeholder="搜索标题 / 内容" style="width:170px">
+            <div class="search-wrap">
+              <input class="input" id="wlSearch" placeholder="搜索标题 / 内容" style="width:170px">
+              <button class="search-clear" id="wlSearchClear" type="button" hidden title="清空搜索" aria-label="清空搜索">×</button>
+            </div>
             <button class="btn btn-primary btn-sm" id="wlStatBtn">统计当月</button>
           </div>
         </div>
@@ -3036,6 +3039,7 @@ VIEWS.worklog = async (root) => {
     clearTimeout(timer);
     timer = setTimeout(() => { WL.keyword = e.target.value.trim(); loadWorklogs(); }, 280);
   });
+  bindSearchClear($("#wlSearch"), $("#wlSearchClear"));
 
   await loadWorklogs();
 };

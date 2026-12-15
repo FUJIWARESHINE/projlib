@@ -700,6 +700,30 @@ html[data-theme="dark"] .select {
 .search-box .input { padding-left: 34px; }
 .search-box svg { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--text3); pointer-events: none; }
 .search-box .input:focus + svg, .search-box:focus-within svg { color: var(--primary); }
+/* 搜索框一键清空按钮（项目库 / 我的日志；冻存搜索用同款 .fz-search-clear） */
+.search-wrap { position: relative; display: inline-flex; align-items: center; }
+.search-box .input, .search-wrap .input { padding-right: 30px; }
+.search-clear {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: var(--gray-bg);
+  color: var(--text3);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.search-clear[hidden] { display: none; }
+.search-clear:hover { color: var(--text); }
 input[type="number"]::-webkit-outer-spin-button,
 input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 input[type="number"] { -moz-appearance: textfield; appearance: textfield; }

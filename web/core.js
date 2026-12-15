@@ -170,6 +170,26 @@ function money(v) {
   return "¥" + n.toLocaleString("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
 
+/* 搜索框一键清空：有内容时显示 × 按钮，点击清空并派发 input 事件（让原有搜索逻辑刷新）；
+   有内容时按 Esc 也直接清空（只在非空时拦截，空框的 Esc 仍按原逻辑走）。 */
+function bindSearchClear(input, btn) {
+  if (!input || !btn) return;
+  const sync = () => { btn.hidden = !input.value; };
+  const clear = (ev) => {
+    if (!input.value) return;
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+    sync();
+    input.focus();
+  };
+  input.addEventListener("input", sync);
+  input.addEventListener("keydown", (e) => { if (e.key === "Escape" && input.value) clear(e); });
+  btn.addEventListener("mousedown", (e) => e.preventDefault());  // 点按钮时不让输入框失焦
+  btn.addEventListener("click", (e) => { e.preventDefault(); clear(e); });
+  sync();
+}
+
 /* ------------------------------------------------ Toast */
 /* 复制到剪贴板：优先用 Clipboard API，失败回退 execCommand（老内核 / 非安全上下文也能用） */
 function copyText(text) {
