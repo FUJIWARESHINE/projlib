@@ -190,6 +190,268 @@ function bindSearchClear(input, btn) {
   sync();
 }
 
+/* ------------------------------------------------ 自定义下拉框（统一液态玻璃风格）
+   原生 <select> 继续留在 DOM 里当「值与 change 事件来源」：外部 `$("#id").value`、
+   改 `.value`、监听 change、改 innerHTML 选项全部照旧；外面套一层可见按钮，
+   展开菜单挂在 body 上（position:fixed，避免被弹窗/表格裁切）。
+   MutationObserver 自动接管页面里新出现/重绘出来的 select.select 与 select.st-inline。 */
+let _cselOpen = null;
+let _cselSeq = 0;
+
+function _cselStateClasses() {
+  return ["st-inline-empty", "st-inline-done", "st-inline-undone", "st-inline-none"];
+}
+
+function enhanceSelect(sel) {
+  if (!sel || sel.dataset.cselReady === "1") return;
+  sel.dataset.cselReady = "1";
+  const inline = sel.classList.contains("st-inline");
+  const wrap = document.createElement("div");
+  wrap.className = "csel" + (inline ? " csel-inline" : "");
+  const inlineW = sel.style.width;             // 工具栏的 width:150px 等挪到外层
+  if (inlineW) { wrap.style.width = inlineW; sel.style.width = ""; }
+  sel.parentNode.insertBefore(wrap, sel);
+  wrap.appendChild(sel);
+  sel.classList.add("csel-native");
+  sel.tabIndex = -1;
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "csel-btn";
+  btn.setAttribute("aria-haspopup", "listbox");
+  btn.setAttribute("aria-expanded", "false");
+  btn.innerHTML = '<span class="csel-label"></span>'
+    + '<svg class="csel-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"'
+    + ' stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    + '<path d="M6 9l6 6 6-6"/></svg>';
+  const label = btn.querySelector(".csel-label");
+  wrap.appendChild(btn);
+
+  const sync = () => {
+    const opt = sel.options[sel.selectedIndex];
+    label.textContent = opt ? String(opt.textContent || "").trim() : "";
+    btn.disabled = !!sel.disabled;
+    const tip = sel.getAttribute("title") || "";
+    if (tip) btn.title = tip; else btn.removeAttribute("title");
+    if (inline) {
+      _cselStateClasses().forEach((c) => wrap.classList.toggle(c, sel.classList.contains(c)));
+    }
+  };
+
+  // 代码里直接 `sel.value = "x"` 时立刻同步按钮文字（不等 MutationObserver）
+  try {
+    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    Object.defineProperty(sel, "value", {
+      configurable: true,
+      enumerable: false,
+      get() { return desc.get.call(this); },
+      set(v) { desc.set.call(this, v); sync(); },
+    });
+  } catch (e) { /* 老内核不支持实例级覆盖时，仍有 MutationObserver 兜底 */ }
+
+  // 选项 innerHTML 重写、appendChild 选项、disabled / 状态类变化都要同步
+  const mo = new MutationObserver(() => {
+    sync();
+    if (_cselOpen && _cselOpen.sel === sel) rebuildCselMenu(_cselOpen);
+  });
+  mo.observe(sel, {
+    childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ["disabled", "class", "title"],
+  });
+
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (btn.disabled) return;
+    if (_cselOpen && _cselOpen.sel === sel) _cselClose(false);
+    else _cselOpenFor(sel, btn, wrap);
+  });
+  btn.addEventListener("keydown", (e) => {
+    if (btn.disabled) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!_cselOpen || _cselOpen.sel !== sel) _cselOpenFor(sel, btn, wrap);
+    }
+  });
+  sync();
+}
+
+function _cselOpenFor(sel, btn, wrap) {
+  if (_cselOpen) _cselClose(false);
+  if (btn.disabled) return;
+  const menu = document.createElement("div");
+  menu.className = "csel-menu";
+  menu.id = "cselMenu" + (++_cselSeq);
+  menu.setAttribute("role", "listbox");
+  menu.tabIndex = -1;
+  menu.hidden = true;
+  document.body.appendChild(menu);
+  const state = { sel, btn, wrap, menu, active: -1, items: [] };
+  _cselOpen = state;
+  btn.classList.add("open");
+  btn.setAttribute("aria-expanded", "true");
+  rebuildCselMenu(state);
+  menu.hidden = false;
+  positionCselMenu(state);
+  const selIdx = state.items.findIndex((it) => it.selected);
+  _cselSetActive(state, selIdx >= 0 ? selIdx : 0, true);
+  if (document.activeElement !== menu) menu.focus({ preventScroll: true });
+  document.addEventListener("pointerdown", _cselOutside, true);
+  window.addEventListener("scroll", _cselReposition, true);
+  window.addEventListener("resize", _cselReposition);
+}
+
+function rebuildCselMenu(state) {
+  const { sel, menu } = state;
+  menu.innerHTML = "";
+  state.items = [];
+  state.active = -1;
+  const opts = Array.from(sel.options).filter((o) => !o.hidden && o.style.display !== "none");
+  opts.forEach((opt, i) => {
+    const it = document.createElement("button");
+    it.type = "button";
+    it.className = "csel-opt" + (opt.selected ? " on" : "");
+    it.disabled = !!opt.disabled;
+    it.setAttribute("role", "option");
+    it.setAttribute("aria-selected", opt.selected ? "true" : "false");
+    it.dataset.idx = String(i);
+    it.innerHTML = `<span class="csel-opt-t">${esc(String(opt.textContent || "").trim())}</span>`
+      + '<svg class="csel-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"'
+      + ' stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+      + '<path d="M20 6L9 17l-5-5"/></svg>';
+    it.addEventListener("pointermove", () => { if (!it.disabled) _cselSetActive(state, i, false); });
+    it.addEventListener("click", (e) => { e.preventDefault(); _cselPick(state, opt); });
+    menu.appendChild(it);
+    state.items.push({ el: it, opt, selected: !!opt.selected });
+  });
+  menu.onkeydown = (e) => _cselKey(state, e);
+  if (state.items.length) {
+    const selIdx = state.items.findIndex((it) => it.selected);
+    _cselSetActive(state, selIdx >= 0 ? selIdx : 0, true);
+  }
+}
+
+function _cselSetActive(state, idx, scroll) {
+  const items = state.items;
+  if (!items.length) return;
+  const n = items.length;
+  idx = ((idx % n) + n) % n;
+  let guard = 0;
+  while (items[idx].opt.disabled && guard < n) { idx = (idx + 1) % n; guard++; }
+  if (items[idx].opt.disabled) return;
+  items.forEach((it, i) => it.el.classList.toggle("active", i === idx));
+  state.active = idx;
+  if (scroll) {
+    const el = items[idx].el, m = state.menu;
+    const top = el.offsetTop, bottom = top + el.offsetHeight;
+    if (top < m.scrollTop) m.scrollTop = top;
+    else if (bottom > m.scrollTop + m.clientHeight) m.scrollTop = bottom - m.clientHeight;
+  }
+}
+
+function _cselKey(state, e) {
+  const k = e.key;
+  if (k === "Escape" || k === "Tab") {
+    e.preventDefault();
+    e.stopPropagation();
+    _cselClose(true);
+    return;
+  }
+  if (!state.items.length) return;
+  if (k === "ArrowDown") { e.preventDefault(); e.stopPropagation(); _cselSetActive(state, state.active + 1, true); }
+  else if (k === "ArrowUp") { e.preventDefault(); e.stopPropagation(); _cselSetActive(state, state.active - 1, true); }
+  else if (k === "Home") { e.preventDefault(); e.stopPropagation(); _cselSetActive(state, 0, true); }
+  else if (k === "End") { e.preventDefault(); e.stopPropagation(); _cselSetActive(state, state.items.length - 1, true); }
+  else if (k === "Enter" || k === " ") {
+    e.preventDefault();
+    e.stopPropagation();
+    const it = state.items[state.active];
+    if (it && !it.opt.disabled) _cselPick(state, it.opt);
+  }
+}
+
+function _cselPick(state, opt) {
+  const { sel, btn } = state;
+  const changed = sel.value !== opt.value;
+  _cselClose(false);
+  if (changed) {
+    sel.value = opt.value;                       // 实例 setter 会同步按钮文字
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  if (btn.isConnected) btn.focus({ preventScroll: true });
+}
+
+function _cselClose(restoreFocus) {
+  const st = _cselOpen;
+  if (!st) return;
+  _cselOpen = null;
+  st.menu.hidden = true;
+  st.menu.remove();
+  st.btn.classList.remove("open");
+  st.btn.setAttribute("aria-expanded", "false");
+  document.removeEventListener("pointerdown", _cselOutside, true);
+  window.removeEventListener("scroll", _cselReposition, true);
+  window.removeEventListener("resize", _cselReposition);
+  if (restoreFocus && st.btn.isConnected) st.btn.focus({ preventScroll: true });
+}
+
+function _cselOutside(e) {
+  const st = _cselOpen;
+  if (!st) return;
+  if (st.menu.contains(e.target) || st.btn.contains(e.target)) return;
+  _cselClose(false);
+}
+
+function positionCselMenu(state) {
+  const { btn, menu } = state;
+  if (!btn.isConnected) { _cselClose(false); return; }
+  const r = btn.getBoundingClientRect();
+  menu.style.minWidth = Math.round(Math.max(120, r.width)) + "px";
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  let left = r.left;
+  if (left + mw > window.innerWidth - 8) left = window.innerWidth - 8 - mw;
+  if (left < 8) left = 8;
+  const gap = 6;
+  let top = r.bottom + gap;
+  let up = false;
+  if (top + mh > window.innerHeight - 8) {
+    if (r.top - gap - mh >= 8) { top = r.top - gap - mh; up = true; }
+    else top = Math.max(8, window.innerHeight - 8 - mh);
+  }
+  menu.classList.toggle("up", up);
+  menu.style.left = Math.round(left) + "px";
+  menu.style.top = Math.round(top) + "px";
+}
+
+function _cselReposition(e) {
+  const st = _cselOpen;
+  if (!st) return;
+  if (e && e.type === "scroll" && st.menu.contains(e.target)) return;  // 菜单内部滚动不重定位
+  if (!st.btn.isConnected) { _cselClose(false); return; }
+  positionCselMenu(st);
+}
+
+const _CSEL_QUERY = "select.select, select.st-inline";
+function enhanceSelectsIn(root) {
+  if (!root || root.nodeType !== 1) return;
+  if (root.matches && root.matches(_CSEL_QUERY)) enhanceSelect(root);
+  if (root.querySelectorAll) root.querySelectorAll(_CSEL_QUERY).forEach(enhanceSelect);
+}
+
+function initSelectEnhancer() {
+  if (initSelectEnhancer.done) return;
+  initSelectEnhancer.done = true;
+  enhanceSelectsIn(document.body);
+  const obs = new MutationObserver((muts) => {
+    for (const m of muts) {
+      if (m.type === "childList") {
+        m.addedNodes.forEach((n) => { if (n.nodeType === 1) enhanceSelectsIn(n); });
+      }
+    }
+    if (_cselOpen && !_cselOpen.btn.isConnected) _cselClose(false);
+  });
+  obs.observe(document.body, { childList: true, subtree: true });
+}
+
 /* ------------------------------------------------ Toast */
 /* 复制到剪贴板：优先用 Clipboard API，失败回退 execCommand（老内核 / 非安全上下文也能用） */
 function copyText(text) {
@@ -941,4 +1203,8 @@ async function boot() {
   await loadNotifications({ popup: true });
   startNotifPolling();
 }
+
+/* 自定义下拉：脚本在 body 末尾加载，直接初始化；DOM 还没完就走 DOMContentLoaded */
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initSelectEnhancer);
+else initSelectEnhancer();
 

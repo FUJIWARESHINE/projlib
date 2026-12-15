@@ -698,6 +698,162 @@ html[data-theme="dark"] .select {
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a9b2c1' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'><path d='M6 9l6 6 6-6'/></svg>");
 }
 .select option { background: var(--panel-solid); color: var(--text); }
+
+/* ================= 自定义下拉框（统一液态玻璃风格，见 core.js enhanceSelect） ================= */
+.csel { position: relative; display: inline-block; width: 100%; max-width: 100%; min-width: 0; vertical-align: middle; }
+/* 原生 select 只留作取值 / change 来源，不参与视觉与点击 */
+.csel > select.csel-native {
+  position: absolute !important;
+  left: 0; top: 0;
+  width: 1px !important; height: 1px !important;
+  margin: 0 !important; padding: 0 !important;
+  border: 0 !important; opacity: 0 !important;
+  pointer-events: none !important;
+  overflow: hidden !important;
+  clip: rect(0 0 0 0) !important;
+  transition: none !important;
+  background: none !important;
+}
+.csel-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 36px;
+  margin: 0;
+  padding: 0 32px 0 12px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  color: var(--text);
+  background-color: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  transition: border-color .2s var(--ease), box-shadow .24s var(--ease), background-color .24s;
+}
+.csel-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.csel-arrow {
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  color: var(--text3);
+  transform: translateY(-50%);
+  transition: transform .22s var(--ease), color .2s;
+  pointer-events: none;
+}
+.csel-btn:hover { border-color: rgba(10, 124, 255, .28); }
+.csel-btn:hover .csel-arrow { color: var(--text2); }
+.csel-btn:focus-visible,
+.csel-btn:focus,
+.csel-btn.open {
+  outline: none;
+  border-color: var(--primary);
+  background-color: var(--panel-solid);
+  box-shadow: 0 0 0 4px rgba(10, 124, 255, .14);
+}
+.csel-btn.open .csel-arrow,
+.csel-btn:focus-visible .csel-arrow { color: var(--primary); }
+.csel-btn.open .csel-arrow { transform: translateY(-50%) rotate(180deg); }
+.csel-btn:disabled { opacity: .55; cursor: not-allowed; }
+.csel-btn:disabled .csel-arrow { opacity: .6; }
+
+/* 展开的选项面板：挂在 body 上 position:fixed，靠 --glass-* 令牌做玻璃质感 */
+.csel-menu {
+  position: fixed;
+  z-index: 1400;
+  width: max-content;
+  max-width: min(360px, calc(100vw - 16px));
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--glass-brd);
+  border-radius: 15px;
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: blur(22px) saturate(1.35);
+  backdrop-filter: blur(22px) saturate(1.35);
+  box-shadow: var(--shadow-lg), 0 0 0 1px var(--border);
+  transform-origin: top center;
+  animation: cselPop .16s var(--ease) both;
+  scrollbar-width: thin;
+}
+.csel-menu.up { transform-origin: bottom center; animation-name: cselPopUp; }
+.csel-menu[hidden] { display: none; }
+@keyframes cselPop {
+  from { opacity: 0; transform: translateY(-4px) scale(.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes cselPopUp {
+  from { opacity: 0; transform: translateY(4px) scale(.97); }
+  to { opacity: 1; transform: none; }
+}
+.csel-menu:focus { outline: none; }
+.csel-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color .12s, color .12s;
+}
+.csel-opt-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.csel-check { flex-shrink: 0; opacity: 0; color: var(--primary); transition: opacity .12s; }
+.csel-opt.on { color: var(--primary-dark); font-weight: 600; }
+.csel-opt.on .csel-check { opacity: 1; }
+.csel-opt:hover, .csel-opt.active { background: var(--primary-light); color: var(--primary-dark); }
+.csel-opt:disabled { opacity: .4; cursor: not-allowed; }
+html[data-theme="dark"] .csel-opt.on,
+html[data-theme="dark"] .csel-opt:hover,
+html[data-theme="dark"] .csel-opt.active { color: var(--primary); }
+
+/* 表格里的行内完成状态下拉：沿用 .st-inline-* 颜色，保持 28px 行高 */
+.csel-inline { width: 100%; }
+.csel-inline .csel-btn {
+  height: 28px;
+  padding: 0 4px;
+  justify-content: center;
+  border-color: transparent;
+  border-radius: 8px;
+  background-color: transparent;
+  box-shadow: none;
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: center;
+  transition: background-color .18s, border-color .18s, box-shadow .18s;
+}
+.csel-inline .csel-label { flex: 0 1 auto; text-align: center; }
+.csel-inline .csel-arrow { display: none; }
+.csel-inline .csel-btn:hover { border-color: var(--border); background-color: var(--gray-bg); box-shadow: none; }
+.csel-inline .csel-btn:focus-visible,
+.csel-inline .csel-btn:focus,
+.csel-inline .csel-btn.open {
+  border-color: var(--primary);
+  background-color: var(--panel-solid);
+  box-shadow: 0 0 0 3px rgba(10, 124, 255, .16);
+}
+.csel-inline.st-inline-done .csel-btn { color: var(--green); font-weight: 600; }
+.csel-inline.st-inline-undone .csel-btn { color: var(--red); font-weight: 600; }
+.csel-inline.st-inline-none .csel-btn { color: var(--text3); }
+.csel-inline.st-inline-empty .csel-btn { color: var(--text3); opacity: .7; }
+.csel-inline .csel-btn:disabled { opacity: .55; cursor: progress; }
+@media (prefers-reduced-motion: reduce) {
+  .csel-menu { animation: none; }
+  .csel-arrow, .csel-btn, .csel-opt { transition: none; }
+}
 .input.money { text-align: right; }
 .search-box { position: relative; }
 .search-box .input { padding-left: 34px; }
