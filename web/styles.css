@@ -670,7 +670,7 @@ html[data-theme="dark"] .icon-btn .i-sun { opacity: 1; transform: none; }
   background: var(--input-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  transition: border-color .2s var(--ease), box-shadow .24s var(--ease), background .24s;
+  transition: border-color .2s var(--ease), box-shadow .24s var(--ease), background-color .24s;
   -webkit-appearance: none;
   appearance: none;
 }
@@ -680,7 +680,10 @@ html[data-theme="dark"] .icon-btn .i-sun { opacity: 1; transform: none; }
 .input:focus, .select:focus, .textarea:focus {
   outline: none;
   border-color: var(--primary);
-  background: var(--panel-solid);
+  /* ⚠️ 必须只改 background-color：写成 background 简写会把 .select 的箭头
+     background-image / background-position 一起重置成 none / 0% 0%，
+     失焦恢复时背景过渡又会让箭头从左上角滑回右侧（看起来像乱动）。 */
+  background-color: var(--panel-solid);
   box-shadow: 0 0 0 4px rgba(10, 124, 255, .14);
 }
 .select {
