@@ -450,8 +450,13 @@ function fzActiveCardHtml(box) {
       </div>
 
       <div class="card-body tight">
-        <div class="fz-grid${fzIsVol() ? " fz-grid-vol" : ""}" style="--cols:${box.n_cols}">
-          ${fzCellsHtml(box)}
+        <div class="fz-grid-wrap" style="--cols:${box.n_cols};--rows:${box.n_rows}">
+          <div class="fz-axis-corner" aria-hidden="true"></div>
+          <div class="fz-axis-row" aria-hidden="true">${fzAxisNumsHtml(box.n_cols)}</div>
+          <div class="fz-axis-col" aria-hidden="true">${fzAxisNumsHtml(box.n_rows)}</div>
+          <div class="fz-grid${fzIsVol() ? " fz-grid-vol" : ""}" style="--cols:${box.n_cols}">
+            ${fzCellsHtml(box)}
+          </div>
         </div>
       </div>
 
@@ -483,18 +488,29 @@ function fzFoldHtml(box, i) {
     </button>`;
 }
 
+/* 网格横纵坐标表头（列号 / 行号，1 起）：一列一个数字 */
+function fzAxisNumsHtml(n) {
+  const cnt = Math.max(1, Number(n) || 9);
+  return Array.from({ length: cnt }, (_, i) => `<span class="fz-axis-num">${i + 1}</span>`).join("");
+}
+
 function fzCellsHtml(box) {
   const vol = fzIsVol();
+  const cols = Math.max(1, Number(box.n_cols) || 9);
   return (box.slots || []).map((s) => {
     const on = s.status === "stored";
     const name = s.cell_name || "";
     const full = fzDictFull(name);
     const sel = FZ.sel.has(s.slot_no) ? " is-sel" : "";
+    // 行列坐标（1 起）：鼠标悬停 / 格子详情标题都能直接看到是第几行第几列
+    const row = Math.floor((s.slot_no - 1) / cols) + 1;
+    const col = ((s.slot_no - 1) % cols) + 1;
+    const pos = `第 ${row} 行第 ${col} 列`;
     if (vol) {
       // 抗体库：编号在左上，抗体名贴右上（长名省略），**剩余体积居中放大** —— 一格主要就看这个数
       const remain = on ? fzVol(s.remaining) : "";
       const low = on && Number(s.remaining) <= 10 ? " low" : "";
-      const label = `第 ${s.slot_no} 格 · ${on ? `剩余 ${remain} μl` : "空闲"}${name ? " · " + name : ""}${on && full ? "（" + full + "）" : ""}`;
+      const label = `第 ${s.slot_no} 格（${pos}） · ${on ? `剩余 ${remain} μl` : "空闲"}${name ? " · " + name : ""}${on && full ? "（" + full + "）" : ""}`;
       return `<button class="fz-cell fz-cell-vol${on ? " is-on" : ""}${low}${sel}" data-box="${box.id}"
         data-slot="${s.slot_no}" aria-label="${esc(label)}" title="${esc(label)}">
         <span class="fz-no">${s.slot_no}</span>
@@ -502,7 +518,7 @@ function fzCellsHtml(box) {
         ${on && name ? `<span class="fz-cell-name">${esc(name)}</span>` : ""}
       </button>`;
     }
-    const label = `第 ${s.slot_no} 格 · ${on ? "在库" : "空闲"}${name ? " · " + name : ""}${on && full ? "（" + full + "）" : ""}`;
+    const label = `第 ${s.slot_no} 格（${pos}） · ${on ? "在库" : "空闲"}${name ? " · " + name : ""}${on && full ? "（" + full + "）" : ""}`;
     return `<button class="fz-cell${on ? " is-on" : ""}${sel}" data-box="${box.id}"
       data-slot="${s.slot_no}" aria-label="${esc(label)}" title="${esc(label)}">
       <span class="fz-no">${s.slot_no}</span>
@@ -1145,7 +1161,11 @@ function fzSlotHtml(box, slotNo, events, editEv) {
          <button class="btn btn-primary" id="fzEvSave">记一笔</button>`)
     : `<button class="btn btn-ghost" data-close>关闭</button>`;
 
-  return { title: `${box.name} · 第 ${slotNo} 格`, body, footer };
+  // 详情标题带行列坐标：直观知道这格在第几行第几列（1 起）
+  const nCols = Math.max(1, Number(box.n_cols) || 9);
+  const rNo = Math.floor((slotNo - 1) / nCols) + 1;
+  const cNo = ((slotNo - 1) % nCols) + 1;
+  return { title: `${box.name} · 第 ${slotNo} 格（第 ${rNo} 行第 ${cNo} 列）`, body, footer };
 }
 
 /* 绑定弹窗内的交互。打开与就地刷新都要绑一次 —— 刷新会换掉 body / footer 的节点。 */
@@ -1662,16 +1682,26 @@ function fzBindCellAutoComplete(inputSel, menuSel) {
     input.focus();
   };
 
+  // 匹配规则：简称前缀（he…）排最前，其次是简称中间包含（81 → Tca-8113），
+  // 最后是中文全称包含（输入「宫颈」也能找到 HeLa）；都不含才不出。
+  const rank = (e, kw) => {
+    const k = fzKey(e.code);
+    if (k.startsWith(kw)) return 0;
+    if (k.includes(kw)) return 1;
+    return 2;
+  };
   const open = () => {
     const kw = (input.value || "").trim().toLowerCase();
     if (!kw) { close(); return; }
     const seen = new Set();
     items = (FZ.dictList || []).filter((e) => {
       const k = fzKey(e.code);
-      if (!k || k === kw || !k.startsWith(kw) || seen.has(k)) return false;
+      if (!k || k === kw || seen.has(k)) return false;
+      const full = String(e.full_name || "").toLowerCase();
+      if (!k.startsWith(kw) && !k.includes(kw) && !full.includes(kw)) return false;
       seen.add(k);
       return true;
-    }).sort((a, b) => fzKey(a.code).localeCompare(fzKey(b.code)));
+    }).sort((a, b) => rank(a, kw) - rank(b, kw) || fzKey(a.code).localeCompare(fzKey(b.code)));
     if (!items.length) { close(); return; }
     active = Math.min(Math.max(active, 0), items.length - 1);
     menu.innerHTML = items.map((e, i) => `
@@ -1797,21 +1827,10 @@ function fzDictHtml(d) {
 
   const emptyTip = !items.length && !used.length
     ? `<div class="fz-hist-empty">库里还没有${esc(cfg.itemNoun)}记录，也没有字典词条${
-        canWrite ? "，可以在下面手动新增" : ""}。</div>`
+        canWrite ? "，可以在上面手动新增" : ""}。</div>`
     : "";
 
   return `
-    <p class="fz-hint" style="margin-top:0">字典把「英文简称」和「${esc(cfg.dictFullLabel)} / ${srcLabel}」对应起来（忽略大小写）。
-      修改后，所有在库格位、格子详情和搜索都会立即显示新的${esc(cfg.dictFullLabel)}；${srcLabel}有值时还会同步写回该简称的全部存取流水，
-      留空则不改动流水里已有的${srcLabel}。</p>
-    <div class="fz-dict-head">
-      <span>简称</span><span>${esc(cfg.dictFullLabel)}</span><span>${srcLabel}</span><span>操作</span>
-    </div>
-    <div class="fz-dict-list">
-      ${emptyTip}
-      ${regRows}
-      ${pendingRows}
-    </div>
     ${canWrite ? `
     <div class="fz-dict-addwrap">
       <div class="fz-dict-addtitle">新增词条</div>
@@ -1824,6 +1843,17 @@ function fzDictHtml(d) {
         <span class="fz-dict-acts"><button class="btn btn-primary btn-sm" id="fzDictNewAdd">添加</button></span>
       </div>
     </div>` : ""}
+    <p class="fz-hint">字典把「英文简称」和「${esc(cfg.dictFullLabel)} / ${srcLabel}」对应起来（忽略大小写）。
+      修改后，所有在库格位、格子详情和搜索都会立即显示新的${esc(cfg.dictFullLabel)}；${srcLabel}有值时还会同步写回该简称的全部存取流水，
+      留空则不改动流水里已有的${srcLabel}。</p>
+    <div class="fz-dict-head">
+      <span>简称</span><span>${esc(cfg.dictFullLabel)}</span><span>${srcLabel}</span><span>操作</span>
+    </div>
+    <div class="fz-dict-list">
+      ${emptyTip}
+      ${regRows}
+      ${pendingRows}
+    </div>
     <p class="fz-hint">共登记 <b>${items.length}</b> 条${
       pending.length ? `，库内还有 <b>${pending.length}</b> 个简称未登记` : ""}。</p>`;
 }

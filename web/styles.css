@@ -3030,15 +3030,56 @@ html[data-theme="dark"] [data-fzc="indigo"] { --fzc: #a99bff; --fzc-bg: rgba(140
 /* 网格：列数由行内 --cols 决定；格子尺寸保持不变（边长封顶 64px、正方形），
    整块网格在卡片里居中。卡片本身吃满窗口宽度，但盒子还是原来那个盒子。
    user-select:none —— 拖动框选时别把格位编号当文字选上。 */
-.fz-grid {
+/* 网格 + 横纵坐标表头（列号在上、行号在左，1 起） */
+.fz-grid-wrap {
+  --gap: 6px;
+  --axis: 20px;
+  display: grid;
+  grid-template-columns: var(--axis) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  column-gap: 6px;
+  row-gap: 4px;
+  max-width: calc(var(--cols, 9) * 64px + (var(--cols, 9) - 1) * var(--gap) + var(--axis) + 6px);
+  margin-inline: auto;
+}
+.fz-axis-corner { grid-column: 1; grid-row: 1; }
+.fz-axis-row {
+  grid-column: 2;
+  grid-row: 1;
   display: grid;
   grid-template-columns: repeat(var(--cols, 9), minmax(0, 1fr));
-  gap: 6px;
-  max-width: calc(var(--cols, 9) * 64px + (var(--cols, 9) - 1) * 6px);
-  margin-inline: auto;
+  gap: var(--gap);
+}
+.fz-axis-col {
+  grid-column: 1;
+  grid-row: 2;
+  display: grid;
+  grid-template-rows: repeat(var(--rows, 9), minmax(0, 1fr));
+  gap: var(--gap);
+  min-height: 0;
+}
+.fz-axis-num {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text3);
   user-select: none;
   -webkit-user-select: none;
 }
+.fz-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 9), minmax(0, 1fr));
+  gap: var(--gap, 6px);
+  width: 100%;
+  margin: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.fz-grid-wrap > .fz-grid { grid-column: 2; grid-row: 2; }
 
 .fz-cell {
   position: relative;
@@ -3781,9 +3822,9 @@ html[data-theme="dark"] .fz-fold {
 .fz-dict-ro { font-size: 11.5px; color: var(--text3); white-space: nowrap; }
 .fz-dict-pending { border-style: dashed; }
 .fz-dict-addwrap {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--border);
+  margin: 0 0 12px;
+  padding: 0 0 12px;
+  border-bottom: 1px dashed var(--border);
 }
 .fz-dict-addtitle { font-size: 12px; font-weight: 600; color: var(--text2); margin-bottom: 8px; }
 .fz-dict-manual { padding: 0; border: none; background: transparent; }
@@ -3796,6 +3837,8 @@ html[data-theme="dark"] .fz-fold {
 @media (max-width: 640px) {
   .fz-row2 { grid-template-columns: 1fr; }
   .fz-grid { gap: 4px; }
+  .fz-grid-wrap { --gap: 4px; --axis: 16px; }
+  .fz-axis-num { font-size: 9.5px; }
   /* 窄屏下竖条挤不下，卡片让出宽度优先给网格 */
   .fz-acc { gap: 6px; }
   /* 9 列 × 最小 40px + 间距/内边距 ≈ 432，卡片再窄网格就要溢出来了 */
