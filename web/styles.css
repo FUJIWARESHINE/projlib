@@ -3145,11 +3145,6 @@ html[data-theme="dark"] [data-fzc="indigo"] { --fzc: #a99bff; --fzc-bg: rgba(140
   padding: 1px 6px;
   border-radius: 999px;
   background-color: var(--green);
-  background-image: linear-gradient(115deg,
-    rgba(255, 255, 255, 0) 0%,
-    rgba(255, 255, 255, .38) 44%,
-    rgba(255, 255, 255, 0) 100%);
-  background-size: 260% 100%;
   color: var(--panel-solid);
   /* 高光扫过时白字会被吃掉，补一层淡描边保证任何时刻都读得出来 */
   text-shadow: 0 0 3px rgba(0, 0, 0, .34);
@@ -3160,41 +3155,44 @@ html[data-theme="dark"] [data-fzc="indigo"] { --fzc: #a99bff; --fzc-bg: rgba(140
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  animation: fzTagFlow 4.6s ease-in-out infinite;
 }
+/* 流光扫过（2026-12-16 性能优化）：原来「明暗流动」是 background-position 动画、
+   加上高光 ::after 还有一层 —— 81 个满载格子每帧都在重绘/合成，切换盒子掉到 30fps。
+   现在合并成**一条** 260% 宽的渐变层，只做 transform 位移（合成层），明暗 + 青色高光一起扫过。
+   ⚠️ 别再改回 background-position / left 动画。 */
 .fz-cell-name::after {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -45%;
-  width: 55%;
-  /* 淡青绿的高光，不是纯白 —— 纯白会把整条标签刷白、字就没了 */
-  background: linear-gradient(100deg, transparent, rgba(198, 255, 224, .72), transparent);
-  transform: skewX(-18deg);
-  animation: fzTagShine 3.4s ease-in-out infinite;
+  left: 0;
+  width: 260%;
+  background: linear-gradient(115deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, .34) 33%,
+    rgba(255, 255, 255, 0) 46%,
+    rgba(198, 255, 224, .70) 55%,
+    rgba(198, 255, 224, 0) 66%,
+    rgba(255, 255, 255, 0) 100%);
+  transform: translateX(0) skewX(-14deg);
+  animation: fzTagShine 4.6s ease-in-out infinite;
   pointer-events: none;
+  will-change: transform;
 }
 /* 暗色下亮绿底 + 深色字，再补一圈很淡的外溢光，荧光贴纸的感觉才到位 */
 html[data-theme="dark"] .fz-cell-name {
   box-shadow: 0 0 10px -2px rgba(62, 213, 152, .6);
   text-shadow: none;          /* 深色字不需要描边，加了反而糊 */
 }
-@keyframes fzTagFlow {
-  0%, 100% { background-position: 0% 50%; }
-  50%      { background-position: 100% 50%; }
-}
 @keyframes fzTagShine {
-  0%        { left: -45%; }
-  58%, 100% { left: 112%; }
+  0%, 100% { transform: translateX(0) skewX(-14deg); }
+  50%      { transform: translateX(-61.54%) skewX(-14deg); }   /* 260% 宽左移 -160% 父宽 */
 }
 /* 全部同步：不设错峰延时，所有名字条同一时刻开始流光。
    （2026-12-11 用户要求：原来按 nth-child 分了 4 个相位错开，看着一片一片地闪，很割裂） */
 
 @media (prefers-reduced-motion: reduce) {
-  .fz-cell-name,
-  .fz-cell-name::after { animation: none; }
-  .fz-cell-name::after { display: none; }
+  .fz-cell-name::after { animation: none; display: none; }
 }
 /* 在库：底色保持中性，靠绿色描边 + 绿编号 + 荧光标签三处一起表达，不靠整块绿底 */
 .fz-cell.is-on { border-color: rgba(16, 160, 92, .55); }

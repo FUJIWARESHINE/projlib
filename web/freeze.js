@@ -421,9 +421,9 @@ function fzSwitch(id, fromEl) {
       clipPath: `inset(0 ${Math.round(clip0 * .45)}px 0 0)`, opacity: 1, offset: .68 },
     { transform: "translate(0px, 0px)", clipPath: "inset(0 0px 0 0)", opacity: 1 },
   ], { duration: 540, easing: "cubic-bezier(.33, 0, .25, 1)" });
-  anim.onfinish = () => {
-    card.style.zIndex = "";
-  };
+  const endSwitch = () => { card.style.zIndex = ""; };
+  anim.onfinish = endSwitch;
+  anim.oncancel = endSwitch;
 }
 
 /* 展开的那张：完整网格 */
@@ -641,36 +641,47 @@ function fzPaintSel() {
    抗体库的荧光标签给一个更高的下限（9.5px）：抗体名普遍比细胞名长，
    再往下缩就糊成一团了，宁可早点用省略号（完整名字在 title 里）。 */
 function fzFitCellNames() {
+  const grid = document.querySelector("#fzBoxes .fz-grid");
+  if (!grid) return;
+  const gw = grid.querySelectorAll(".fz-cell-name").length ? grid.clientWidth : 0;
+  // 同一张网格、宽度没变就不再重复量（fzRender 后同步量一次，ResizeObserver 回调这次直接跳过）。
+  // ⚠️ 必须按「网格宽度」做缓存：渲染换新网格节点后 dataset 是空的，自然会重新量。
+  if (gw && grid.dataset.fitW === String(gw)) return;
   const names = $$("#fzBoxes .fz-cell-name");
-  if (!names.length) return;
-  const range = document.createRange();
-  names.forEach((el) => {
-    el.style.fontSize = "";             // 先回默认，再按需缩
+  if (!names.length) { grid.dataset.fitW = String(gw); return; }
+  // ★ 用 canvas.measureText 量文字宽度（2026-12-16 性能优化）：
+  //   原来对 81 个格子逐个 Range.getBoundingClientRect / 读 clientWidth / 写 font-size，
+  //   交替触发布局，单次 fzRender 光这一项就要 ~18ms，切换盒子就卡一下。
+  //   现在字体样式整张网格读一次，文字宽度用 canvas 量（纯计算、不触发布局），
+  //   所有 font-size 写完后只发生一次排版。
+  for (const el of names) el.style.fontSize = "";      // 回默认字号（避免上次缩过的内联值干扰）
+  const baseCs = getComputedStyle(names[0]);
+  const baseFs = parseFloat(baseCs.fontSize) || 12;
+  const cv = fzFitCellNames._cv || (fzFitCellNames._cv = document.createElement("canvas"));
+  const ctx = cv.getContext("2d");
+  ctx.font = `${baseCs.fontWeight || 500} ${baseFs}px ${baseCs.fontFamily || "sans-serif"}`;
+  // 同一网格里每个格子的宽高一致，读一次即可（省掉 80 次布局读取）
+  const cellW = (names[0].parentElement && names[0].parentElement.clientWidth) || 0;
+  const plan = [];
+  for (const el of names) {
     const cell = el.parentElement;
-    if (!cell) return;
+    if (!cell) continue;
     const isVol = cell.classList.contains("fz-cell-vol");
-    const PAD = isVol ? 10 : 12;        // 气泡左右内边距合计（抗体库 1px 5px，冻存 1px 6px）
+    const PAD = isVol ? 10 : 12;                       // 气泡左右内边距合计（抗体库 1px 5px，冻存 1px 6px）
     const MIN_FS = isVol ? 9.5 : 8;
-    // 气泡的 max-width 就是 padding box 宽减 8（见 styles.css）
-    const room = cell.clientWidth - 8;  // 气泡可用总宽
-    const avail = room - PAD - 2;       // 文字可用宽（留 2px 余量，卡太紧会被省略号吃掉）
-    if (avail <= 6) return;
-    // ⚠️ 别用 el.scrollWidth 量文字：气泡上还挂着一个扫光伪元素（::after 会跑到 112%），
-    //    它会把 scrollWidth 撑大，量出来的宽度跟着动画相位跳，字号就被乱缩。
-    //    Range 量的是文字本身，不受伪元素影响。
-    range.selectNodeContents(el);
-    let tw = range.getBoundingClientRect().width;
-    if (tw <= avail) return;            // 放得下 → 维持原字号
-    const base = parseFloat(getComputedStyle(el).fontSize) || 12;
-    let fs = Math.max(MIN_FS, Math.min(base, base * avail / tw));
-    el.style.fontSize = `${fs.toFixed(2)}px`;
-    // 字宽不是严格线性的，量一次补正，避免还差几像素
-    range.selectNodeContents(el);
-    tw = range.getBoundingClientRect().width;
-    if (tw > avail) {
-      el.style.fontSize = `${Math.max(MIN_FS, fs * avail / tw).toFixed(2)}px`;
-    }
-  });
+    // 气泡的 max-width 就是 padding box 宽减 8（见 styles.css）；再留 4px 余量，
+    // 否则文字宽度正好等于内容宽时，居中文本会因亚像素取整两头被裁掉（如 Tca-8113 少个 T）
+    const avail = (cellW || cell.clientWidth) - 8 - PAD - 4;
+    if (avail <= 6) continue;
+    const text = el.textContent || "";
+    if (!text) continue;
+    const tw = ctx.measureText(text).width;
+    if (tw <= avail) continue;                         // 放得下 → 维持默认字号（已复位）
+    const fs = Math.max(MIN_FS, Math.min(baseFs, baseFs * avail / tw));
+    plan.push({ el, fs });
+  }
+  for (const p of plan) p.el.style.fontSize = `${p.fs.toFixed(2)}px`;
+  grid.dataset.fitW = String(gw);
 }
 
 /* 网格尺寸一变就重量名字（首次渲染时布局还没定，量早了会误缩字号）。
