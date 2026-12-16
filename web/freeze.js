@@ -696,7 +696,10 @@ function fzBatchDialog(action) {
           <div class="field"><label>日期</label>
             <input class="input" type="date" id="fzBDate" value="${fzToday()}"></div>
           <div class="field"><label>${esc(cfg.itemNoun)}名称${isIn || !vol ? "" : ' <span style="color:var(--text3);font-weight:400">（可不填）</span>'}</label>
-            <input class="input" id="fzBCell" placeholder="${esc(cfg.namePh)}" maxlength="60">
+            <div class="fz-ac">
+              <input class="input" id="fzBCell" placeholder="${esc(cfg.namePh)}" maxlength="60" autocomplete="off">
+              <div class="fz-ac-menu" id="fzBAcMenu" hidden></div>
+            </div>
             <div class="fz-dict-hint" id="fzBDictHint" hidden></div></div>
         </div>
         <div class="fz-row2">
@@ -734,6 +737,7 @@ function fzBatchDialog(action) {
     onMount: () => {
       fzBindMulti($("#modalRoot"));
       fzBindDictAuto("#fzBCell", "#fzBDictHint", "#fzBSource", true);
+      fzBindCellAutoComplete("#fzBCell", "#fzBAcMenu");
       const btn = $("#fzBSubmit");
       if (btn) btn.addEventListener("click", () => fzSubmitBatch(action, slots, box.id));
       const cell = $("#fzBCell");
@@ -1101,8 +1105,11 @@ function fzSlotHtml(box, slotNo, events, editEv) {
       </div>
       <div class="fz-row2">
         <div class="field"><label>${esc(cfg.itemNoun)}名称</label>
-          <input class="input" id="fzEvCell" value="${esc(editing ? ev.cell_name : cur.cell_name)}"
-            placeholder="${esc(cfg.namePh)}" maxlength="60">
+          <div class="fz-ac">
+            <input class="input" id="fzEvCell" value="${esc(editing ? ev.cell_name : cur.cell_name)}"
+              placeholder="${esc(cfg.namePh)}" maxlength="60" autocomplete="off">
+            <div class="fz-ac-menu" id="fzEvAcMenu" hidden></div>
+          </div>
           <div class="fz-dict-hint" id="fzEvDictHint" hidden></div></div>
         <div class="field"><label>来源</label>
           <select class="select" id="fzEvSource">${sourceOpts}</select></div>
@@ -1151,6 +1158,7 @@ function fzBindSlot(boxId, slotNo, events, editEv) {
   }
   fzBindMulti(root);       // 应用多选下拉（就地刷新后节点会换，得重新绑）
   fzBindDictAuto("#fzEvCell", "#fzEvDictHint", "#fzEvSource", !editEv);
+  fzBindCellAutoComplete("#fzEvCell", "#fzEvAcMenu");
   if (fzIsVol()) {
     const actSel = root.querySelector("#fzEvAction");
     if (actSel) {
@@ -1617,6 +1625,92 @@ function fzBindDictAuto(inputSel, hintSel, sourceSel, autoSourceInit) {
   };
   sync(!!autoSourceInit);
   input.addEventListener("input", () => sync(true));
+}
+
+/* ------------------------------------------------ 细胞名称联想（自动补全）
+   在名称框输入简称前缀（如 he）→ 列出细胞字典里所有以它开头的简称（忽略大小写），
+   显示 简称 + 中文全称 + 来源；点击 / 上下键选 + 回车 填入简称，
+   再派发 input 事件让上面的 fzBindDictAuto 把中文全称提示和来源一起带出来。 */
+function fzBindCellAutoComplete(inputSel, menuSel) {
+  const input = $(inputSel);
+  const menu = $(menuSel);
+  if (!input || !menu) return;
+  if (FZ.kind !== "cell") { menu.hidden = true; return; }
+  let items = [];
+  let active = -1;
+  let skipOpen = false;      // 点选/回车填入后不再因为这次 input 又弹出来
+
+  const close = () => {
+    items = [];
+    active = -1;
+    menu.hidden = true;
+    menu.innerHTML = "";
+  };
+
+  const highlight = () => {
+    [...menu.querySelectorAll(".fz-ac-item")].forEach((el, i) => {
+      el.classList.toggle("is-active", i === active);
+      if (i === active) el.scrollIntoView({ block: "nearest" });
+    });
+  };
+
+  const pick = (code) => {
+    input.value = code;
+    skipOpen = true;
+    close();
+    input.dispatchEvent(new Event("input", { bubbles: true }));  // 带出中文全称提示 + 来源
+    input.focus();
+  };
+
+  const open = () => {
+    const kw = (input.value || "").trim().toLowerCase();
+    if (!kw) { close(); return; }
+    const seen = new Set();
+    items = (FZ.dictList || []).filter((e) => {
+      const k = fzKey(e.code);
+      if (!k || k === kw || !k.startsWith(kw) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    }).sort((a, b) => fzKey(a.code).localeCompare(fzKey(b.code)));
+    if (!items.length) { close(); return; }
+    active = Math.min(Math.max(active, 0), items.length - 1);
+    menu.innerHTML = items.map((e, i) => `
+      <button type="button" class="fz-ac-item${i === active ? " is-active" : ""}" data-ac="${esc(e.code)}">
+        <span class="fz-ac-code">${esc(e.code)}</span>
+        <span class="fz-ac-full">${esc(e.full_name || "（未填中文全称）")}</span>
+        ${e.source_label ? `<span class="fz-ac-src">${esc(e.source_label)}</span>` : ""}
+      </button>`).join("");
+    menu.hidden = false;
+  };
+
+  input.setAttribute("autocomplete", "off");
+  input.addEventListener("input", () => {
+    if (skipOpen) { skipOpen = false; close(); return; }
+    active = 0;
+    open();
+  });
+  input.addEventListener("focus", () => {
+    if (input.value.trim()) { active = 0; open(); }
+  });
+  input.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== input) close(); }, 120));
+  input.addEventListener("keydown", (e) => {
+    if (menu.hidden || !items.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault(); active = (active + 1) % items.length; highlight();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault(); active = (active - 1 + items.length) % items.length; highlight();
+    } else if (e.key === "Enter") {
+      if (active >= 0 && items[active]) { e.preventDefault(); pick(items[active].code); }
+    } else if (e.key === "Escape") {
+      e.preventDefault(); e.stopPropagation(); close();   // 只收联想，不关整个弹窗
+    }
+  });
+  // mousedown 先阻止默认失焦 —— 不然 input 一 blur 菜单就收了，点击落不到选项上
+  menu.addEventListener("mousedown", (e) => e.preventDefault());
+  menu.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-ac]");
+    if (btn) pick(btn.dataset.ac);
+  });
 }
 
 /* ------------------------------------------------ 字典弹窗（细胞字典 / 抗体字典）

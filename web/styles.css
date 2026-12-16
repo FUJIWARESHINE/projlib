@@ -3671,6 +3671,58 @@ html[data-theme="dark"] .fz-fold {
 .fz-form-sec.is-locked .select:disabled,
 .fz-form-sec.is-locked .fz-ms-btn:disabled { opacity: .78; cursor: not-allowed; color: var(--text2); }
 
+/* 细胞名称联想下拉（输入简称前缀 → 匹配细胞字典） */
+.fz-ac { position: relative; }
+.fz-ac-menu {
+  position: absolute;
+  z-index: 60;
+  left: 0;
+  right: 0;
+  top: calc(100% + 6px);
+  max-height: 232px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--panel-solid);
+  box-shadow: 0 18px 36px -22px rgba(16, 24, 40, .55), 0 0 0 1px var(--border);
+}
+.fz-ac-menu[hidden] { display: none; }
+.fz-ac-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.fz-ac-item:hover,
+.fz-ac-item.is-active { background: var(--blue-bg); }
+.fz-ac-code { flex: 0 0 auto; font-size: 12.5px; font-weight: 600; color: var(--text); }
+.fz-ac-full {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--text2);
+}
+.fz-ac-src {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  line-height: 1.7;
+  color: var(--text2);
+  background: var(--gray-bg);
+}
+
 /* ------------------------------------------------ 表单里的字典提示 */
 .fz-dict-hint {
   margin-top: 5px;
