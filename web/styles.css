@@ -2924,7 +2924,8 @@ html[data-theme="dark"] .fz-search-res { border-color: var(--border); }
   transition: background .14s var(--ease);
 }
 .fz-sr:hover { background: var(--row-hover); }
-.fz-sr-cell { font-size: 13px; font-weight: 500; color: var(--text); }
+.fz-sr-cell { font-size: 13px; font-weight: 500; color: var(--text); display: inline-flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.fz-sr-full { font-size: 12px; font-weight: 400; color: var(--text2); }
 .fz-sr-meta { font-size: 11.5px; color: var(--text3); line-height: 1.5; }
 .fz-sr-meta b { color: var(--text2); font-weight: 500; }
 .fz-sr-empty { padding: 16px 10px; font-size: 12.5px; color: var(--text3); text-align: center; }
@@ -3529,7 +3530,10 @@ html[data-theme="dark"] .fz-fold {
   background: var(--gray-bg);
 }
 .fz-flag.on { color: var(--green); background: var(--green-bg); }
-.fz-slot-cell { font-size: 13px; font-weight: 500; color: var(--text); }
+.fz-slot-cell { font-size: 13px; font-weight: 500; color: var(--text); display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
+/* 中文全称：紧跟在简称后面（用户指定位置）。字典里登记后自动出现 */
+.fz-slot-full { font-size: 13px; font-weight: 500; color: var(--text2); }
+.fz-slot-head .fz-src { margin-left: 0; }
 .fz-slot-tip { margin-left: auto; font-size: 12px; color: var(--text3); }
 
 .fz-form {
@@ -3636,6 +3640,105 @@ html[data-theme="dark"] .fz-fold {
 @media (max-width: 900px) {
   /* 9 列 × 最小 40px 的格子 + 间距 + 卡片内边距 ≈ 448，低于这个网格会溢出 */
   .fz-acc > .fz-box { min-width: 460px; }
+}
+
+/* 抗体库详情表单：上下两块（抗体固有属性 / 操作属性） */
+.fz-form-ab { display: flex; flex-direction: column; gap: 12px; }
+.fz-form-sec {
+  padding: 12px 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  transition: background .16s var(--ease), opacity .16s var(--ease);
+}
+.fz-form-sec .fz-row2 + .fz-row2 { margin-top: 12px; }
+.fz-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.fz-sec-title { font-size: 12.5px; font-weight: 650; color: var(--text); }
+.fz-sec-tip { font-size: 11.5px; color: var(--text3); }
+/* 按钮自带 display:inline-flex 会顶掉 [hidden]，必须显式关掉 */
+.fz-sec-acts { display: inline-flex; align-items: center; gap: 6px; }
+.fz-sec-acts .btn[hidden] { display: none; }
+.fz-sec-acts .btn { height: 28px; padding: 0 12px; font-size: 12px; }
+.fz-form-sec.is-locked { background: var(--gray-bg); }
+.fz-form-sec.is-locked .input:disabled,
+.fz-form-sec.is-locked .select:disabled,
+.fz-form-sec.is-locked .fz-ms-btn:disabled { opacity: .78; cursor: not-allowed; color: var(--text2); }
+
+/* ------------------------------------------------ 表单里的字典提示 */
+.fz-dict-hint {
+  margin-top: 5px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text2);
+}
+.fz-dict-hint b { font-weight: 600; color: var(--primary); }
+
+/* ------------------------------------------------ 字典弹窗（细胞字典 / 抗体字典） */
+.fz-dict-head,
+.fz-dict-row {
+  display: grid;
+  grid-template-columns: minmax(92px, 1.1fr) minmax(130px, 1.7fr) minmax(110px, 1fr) 132px;
+  gap: 8px;
+  align-items: center;
+}
+.fz-dict-head {
+  margin: 12px 0 6px;
+  padding: 0 4px;
+  font-size: 11.5px;
+  color: var(--text3);
+}
+.fz-dict-head span:last-child { text-align: right; padding-right: 8px; }
+.fz-dict-acts { display: flex; gap: 6px; justify-content: flex-end; align-items: center; flex-wrap: nowrap; }
+.fz-dict-list { display: flex; flex-direction: column; gap: 8px; }
+.fz-dict-row {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+}
+.fz-dict-row .input,
+.fz-dict-row .select { height: 34px; font-size: 12.5px; }
+.fz-dict-code {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.fz-dict-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.6;
+  color: var(--amber);
+  background: var(--amber-bg);
+}
+.fz-dict-n { font-size: 10.5px; font-weight: 400; color: var(--text3); }
+.fz-dict-ro { font-size: 11.5px; color: var(--text3); white-space: nowrap; }
+.fz-dict-pending { border-style: dashed; }
+.fz-dict-addwrap {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+}
+.fz-dict-addtitle { font-size: 12px; font-weight: 600; color: var(--text2); margin-bottom: 8px; }
+.fz-dict-manual { padding: 0; border: none; background: transparent; }
+
+@media (max-width: 640px) {
+  .fz-dict-head { display: none; }
+  .fz-dict-row { grid-template-columns: 1fr 1fr; }
 }
 
 @media (max-width: 640px) {

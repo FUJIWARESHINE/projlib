@@ -323,6 +323,21 @@ CREATE TABLE IF NOT EXISTS freeze_events(
   created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_freeze_events_slot ON freeze_events(box_id, slot_no, id);
+
+-- 细胞 / 抗体字典（2026-12-16）：英文简称 → 中文全称 + 来源。
+-- 格位 / 流水里仍只存简称（cell_name），展示时按简称（忽略大小写）查字典拼上全称；
+-- 改一处字典，所有在库格位 / 历史流水的全称立刻跟着变。
+CREATE TABLE IF NOT EXISTS freeze_dict(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL DEFAULT 'cell',   -- cell=细胞字典 / ab=抗体字典
+  code TEXT NOT NULL DEFAULT '',       -- 简称（如 BMSC / A549 / Raw264.7）
+  full_name TEXT NOT NULL DEFAULT '',  -- 中文全称
+  source TEXT DEFAULT '',              -- 来源：细胞=人源…；抗体=宿主种属
+  note TEXT DEFAULT '',
+  created_at TEXT,
+  updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_freeze_dict_kind ON freeze_dict(kind);
 """
 
 # ------------------------------------------------------------------ 路径
@@ -493,6 +508,12 @@ def _migrate(conn) -> None:
     scols = {r["name"] for r in conn.execute("PRAGMA table_info(freeze_slots)")}
     if scols and "remaining" not in scols:
         conn.execute("ALTER TABLE freeze_slots ADD COLUMN remaining REAL NOT NULL DEFAULT 0")
+    # ⑬ 细胞字典（2026-12-16）：抗体库不需要字典（一个抗体只占一格），
+    #    清掉误建的抗体词条（表由 SCHEMA 建好；老库没有这张表时 executescript 刚补上）
+    try:
+        conn.execute("DELETE FROM freeze_dict WHERE kind<>'cell'")
+    except sqlite3.OperationalError:
+        pass
     if "created_at" in pcols:
         conn.execute(
             "UPDATE projects SET created_at = "
@@ -2494,11 +2515,13 @@ _FREEZE_AFTER = {"freeze": "stored", "thaw": ""}
 _AB_AFTER = {"in": "stored", "out": "stored"}
 _AFTER_BY_KIND = {"cell": _FREEZE_AFTER, "ab": _AB_AFTER}
 # 细胞来源（2026-12-10 取代「管数」：一格一次就是 1 管，管数没有意义）
+# 2026-12-16 用户要求：来源展示统一改成英文（Human / Rat / Mouse / Rabbit），与抗体库口径一致；
+# 存的仍是 key（human/rat/mouse/rabbit），老数据不用迁移，改标签即全站生效。
 FREEZE_SOURCES = [
-    ("human", "人源"),
-    ("rat", "大鼠源"),
-    ("mouse", "小鼠源"),
-    ("rabbit", "兔源"),
+    ("human", "Human"),
+    ("rat", "Rat"),
+    ("mouse", "Mouse"),
+    ("rabbit", "Rabbit"),
 ]
 FREEZE_SOURCE_LABEL = dict(FREEZE_SOURCES)
 
@@ -2600,7 +2623,7 @@ def _freeze_box_public(row) -> dict:
     }
 
 
-def _freeze_event_public(row, kind: str = "cell") -> dict:
+def _freeze_event_public(row, kind: str = "cell", dmap: dict | None = None) -> dict:
     d = dict(row)
     act = d.get("action") or ""
     src = d.get("source") or ""
@@ -2609,13 +2632,18 @@ def _freeze_event_public(row, kind: str = "cell") -> dict:
                        AB_REACT_LABEL)
     apps = _sort_keys([x for x in str(d.get("applications") or "").split(",") if x],
                       AB_APP_LABEL)
+    cell_name = d.get("cell_name") or ""
+    full_name = ""
+    if dmap is not None:
+        full_name = (dmap.get(_dict_code_key(cell_name)) or {}).get("full_name") or ""
     return {
         "id": d["id"],
         "box_id": d["box_id"],
         "slot_no": d["slot_no"],
         "action": act,
         "action_label": FREEZE_ACTION_LABEL.get(act, act),
-        "cell_name": d.get("cell_name") or "",
+        "cell_name": cell_name,
+        "cell_full_name": full_name,
         "passage": d.get("passage") or "",
         "source": src,
         "source_label": SOURCE_LABEL_BY_KIND[k].get(src, src),
@@ -2653,6 +2681,7 @@ def list_freeze_boxes(kind: str = "cell") -> list:
             "SELECT s.box_id, s.slot_no, s.status, s.cell_name, s.remaining "
             "FROM freeze_slots s JOIN freeze_boxes b ON b.id = s.box_id "
             "WHERE b.kind=? ORDER BY s.box_id, s.slot_no", (k,)).fetchall()
+        dmap = _dict_map(conn, k)
     boxes = [_freeze_box_public(r) for r in rows]
     by_id = {b["id"]: b for b in boxes}
     for b in boxes:
@@ -2660,9 +2689,12 @@ def list_freeze_boxes(kind: str = "cell") -> list:
     for s in slot_rows:
         b = by_id.get(s["box_id"])
         if b is not None:
+            name = s["cell_name"] or ""
             b["slots"].append({"slot_no": int(s["slot_no"]),
                                "status": s["status"] or "",
-                               "cell_name": s["cell_name"] or "",
+                               "cell_name": name,
+                               "full_name": (dmap.get(_dict_code_key(name)) or {}).get(
+                                   "full_name") or "",
                                "remaining": round(float(s["remaining"] or 0), 2)})
     return boxes
 
@@ -2767,10 +2799,13 @@ def freeze_box_detail(bid: int) -> dict | None:
         slots = conn.execute(
             "SELECT slot_no, status, cell_name, remaining FROM freeze_slots "
             "WHERE box_id=? ORDER BY slot_no", (int(bid),)).fetchall()
+        dmap = _dict_map(conn, row["kind"] or "cell")
     box = _freeze_box_public(row)
     box["slots"] = [{"slot_no": int(s["slot_no"]),
                      "status": s["status"] or "",
                      "cell_name": s["cell_name"] or "",
+                     "full_name": (dmap.get(_dict_code_key(s["cell_name"])) or {}).get(
+                         "full_name") or "",
                      "remaining": round(float(s["remaining"] or 0), 2)} for s in slots]
     return box
 
@@ -2783,7 +2818,8 @@ def freeze_slot_events(bid: int, slot_no: int) -> list:
         rows = conn.execute(
             "SELECT * FROM freeze_events WHERE box_id=? AND slot_no=? "
             "ORDER BY id DESC", (int(bid), int(slot_no))).fetchall()
-    return [_freeze_event_public(r, kind) for r in rows]
+        dmap = _dict_map(conn, kind)
+    return [_freeze_event_public(r, kind, dmap) for r in rows]
 
 
 def search_freeze_cells(keyword: str, limit: int = 200, kind: str = "cell") -> list:
@@ -2799,12 +2835,13 @@ def search_freeze_cells(keyword: str, limit: int = 200, kind: str = "cell") -> l
     kw = (keyword or "").strip()
     if not kw:
         return []
+    needle = kw.casefold()
     # ⚠️ LIKE 里 % 和 _ 是通配符：用户随手输入一个「_」会把整库都捞出来。
     #    这里转义成字面量（ESCAPE '\'），同时不影响大小写不敏感匹配
     #    —— SQLite 的 LIKE 对 ASCII 本来就忽略大小写，GAPDH / gapdh / Gapdh 都能命中。
     esc = kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     like = f"%{esc}%"
-    sql = (
+    base_sql = (
         "SELECT s.box_id, s.slot_no, s.cell_name, s.remaining, b.name AS box_name, b.tank, "
         "  (SELECT e.passage FROM freeze_events e WHERE e.box_id=s.box_id "
         "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS passage, "
@@ -2813,42 +2850,49 @@ def search_freeze_cells(keyword: str, limit: int = 200, kind: str = "cell") -> l
         "  (SELECT e.ev_date FROM freeze_events e WHERE e.box_id=s.box_id "
         "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS ev_date "
         "FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
-        "WHERE b.kind=? AND s.status='stored' AND s.cell_name LIKE ? ESCAPE '\\' "
-        "ORDER BY b.sort, b.id, s.slot_no LIMIT ?"
+        "WHERE b.kind=? AND s.status='stored' "
     )
     with tx() as conn:
-        rows = conn.execute(sql, (first_act, first_act, first_act, k, like,
-                                  int(limit or 200))).fetchall()
+        dmap = _dict_map(conn, k)
+        # 字典命中（简称或中文全称包含关键词）→ 这些简称的格子也要搜出来
+        dict_codes = [e["code"] for key, e in dmap.items()
+                      if needle in key or needle in (e.get("full_name") or "").casefold()]
+        where = "AND s.cell_name LIKE ? ESCAPE '\\'"
+        params = [first_act, first_act, first_act, k, like]
+        if dict_codes:
+            where = ("AND (s.cell_name LIKE ? ESCAPE '\\' "
+                     "OR LOWER(TRIM(s.cell_name)) IN (" + ",".join("?" for _ in dict_codes) + "))")
+            params.extend(c.strip().lower() for c in dict_codes)
+        sql = base_sql + where + " ORDER BY b.sort, b.id, s.slot_no LIMIT ?"
+        rows = conn.execute(sql, (*params, int(limit or 200))).fetchall()
         # ★ Unicode 兜底：SQLite 的 LIKE 只对 ASCII 忽略大小写，
         #   希腊/西里尔大写（如 Β-actin vs β-actin）折不了，这类关键词会 0 命中。
-        #   只在「LIKE 一条都没搜到」且关键词确实存在大小写差异时才补一轮 Python
+        #   只在「一条都没搜到」且关键词确实存在大小写差异时才补一轮 Python
         #   casefold 比对 —— 常规搜索不受影响，大库也不会每次全表扫。
         if not rows and kw.casefold() != kw:
             base = conn.execute(
-                "SELECT s.box_id, s.slot_no, s.cell_name, s.remaining, b.name AS box_name, "
-                "b.tank, "
-                "  (SELECT e.passage FROM freeze_events e WHERE e.box_id=s.box_id "
-                "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS passage, "
-                "  (SELECT e.source  FROM freeze_events e WHERE e.box_id=s.box_id "
-                "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS source, "
-                "  (SELECT e.ev_date FROM freeze_events e WHERE e.box_id=s.box_id "
-                "     AND e.slot_no=s.slot_no AND e.action=? ORDER BY e.id DESC LIMIT 1) AS ev_date "
-                "FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
-                "WHERE b.kind=? AND s.status='stored' "
-                "ORDER BY b.sort, b.id, s.slot_no", (first_act, first_act, first_act, k)
-            ).fetchall()
-            needle = kw.casefold()
-            rows = [r for r in base
-                    if needle in (r["cell_name"] or "").casefold()][:int(limit or 200)]
+                base_sql + "ORDER BY b.sort, b.id, s.slot_no",
+                (first_act, first_act, first_act, k)).fetchall()
+            rows = []
+            for r in base:
+                key = _dict_code_key(r["cell_name"])
+                full = ((dmap.get(key) or {}).get("full_name") or "").casefold()
+                if needle in (r["cell_name"] or "").casefold() or needle in full or needle in key:
+                    rows.append(r)
+            rows = rows[:int(limit or 200)]
     out = []
     for r in rows:
-        src = r["source"] or ""
+        name = r["cell_name"] or ""
+        entry = dmap.get(_dict_code_key(name)) or {}
+        # 字典里填了来源就以字典为准（展示口径统一，旧流水漏同步也能对上）
+        src = entry.get("source") or r["source"] or ""
         out.append({
             "box_id": int(r["box_id"]),
             "box_name": r["box_name"] or "",
             "tank": r["tank"] or "",
             "slot_no": int(r["slot_no"]),
-            "cell_name": r["cell_name"] or "",
+            "cell_name": name,
+            "full_name": entry.get("full_name") or "",
             "remaining": round(float(r["remaining"] or 0), 2),
             "passage": r["passage"] or "",
             "source": src,
@@ -2906,6 +2950,8 @@ def add_freeze_events_batch(payload: dict, user=None) -> dict:
         if kind == "ab" and volume <= 0:
             raise ValueError("请填写体积（μl）")
         source = _freeze_norm_source(payload.get("source"), kind)
+        if not source:
+            source = _dict_source(conn, kind, cell)      # 字典里有来源就自动带出
         react = (_norm_multi(payload.get("react_species"), AB_REACT_LABEL, "反应种属")
                  if kind == "ab" else [])
         apps = (_norm_multi(payload.get("applications"), AB_APP_LABEL, "应用")
@@ -3099,6 +3145,8 @@ def add_freeze_event(payload: dict, user=None) -> dict:
         if kind == "ab" and volume <= 0:
             raise ValueError("请填写体积（μl）")
         source = _freeze_norm_source(payload.get("source"), kind)
+        if not source:
+            source = _dict_source(conn, kind, cell)
         react = (_norm_multi(payload.get("react_species"), AB_REACT_LABEL, "反应种属")
                  if kind == "ab" else [])
         apps = (_norm_multi(payload.get("applications"), AB_APP_LABEL, "应用")
@@ -3125,7 +3173,8 @@ def add_freeze_event(payload: dict, user=None) -> dict:
         eid = cur.lastrowid
         _recalc_slot(conn, bid, slot, kind)
         ev = _freeze_event_row(conn, eid)
-    return _freeze_event_public(ev, kind)
+        dmap = _dict_map(conn, kind)
+    return _freeze_event_public(ev, kind, dmap)
 
 
 def update_freeze_event(eid: int, payload: dict):
@@ -3210,12 +3259,13 @@ def update_freeze_event(eid: int, payload: dict):
             sets.append("note=?")
             args.append(str(payload.get("note") or "").strip())
         if not sets:
-            return _freeze_event_public(row, kind)
+            return _freeze_event_public(row, kind, _dict_map(conn, kind))
         args.append(int(eid))
         conn.execute(f"UPDATE freeze_events SET {', '.join(sets)} WHERE id=?", args)
         _recalc_slot(conn, row["box_id"], row["slot_no"], kind)
         new = _freeze_event_row(conn, eid)
-    return _freeze_event_public(new, kind)
+        dmap = _dict_map(conn, kind)
+    return _freeze_event_public(new, kind, dmap)
 
 
 def delete_freeze_event(eid: int) -> bool:
@@ -3226,6 +3276,54 @@ def delete_freeze_event(eid: int) -> bool:
             return False
         conn.execute("DELETE FROM freeze_events WHERE id=?", (int(eid),))
         _recalc_slot(conn, row["box_id"], row["slot_no"])
+    return True
+
+
+def update_ab_slot_props(bid: int, slot_no: int, payload: dict) -> bool:
+    """修改抗体库某一格的「抗体信息」（名称/批号/宿主种属/反应种属/应用/说明）。
+
+    ★ 2026-12-16 用户要求：抗体信息写错了后续也要能改（前端「抗体」栏的编辑按钮）。
+      抗体一格就是一个抗体，所以改动写回**该格全部流水**：
+        · 名称 / 批号 / 宿主种属 / 反应种属 / 应用 → 所有流水一起更新（历史显示不错位）；
+        · 说明只写回入库流水（取用流水的 note 是操作备注，不覆盖）；
+        · 最后走 _recalc_slot 重算格位 —— 在库时格位 cell_name 取最后一次入库的名称，
+          所以改名后网格上的抗体名也会跟着变。
+    """
+    try:
+        bid = int(bid)
+        slot = int(slot_no)
+    except (TypeError, ValueError):
+        raise ValueError("盒子或格位编号不合法")
+    cell = str(payload.get("cell_name") or "").strip()
+    if not cell:
+        raise ValueError("抗体名称不能为空")
+    passage = str(payload.get("passage") or "").strip()
+    source = _freeze_norm_source(payload.get("source"), "ab")
+    react = _norm_multi(payload.get("react_species"), AB_REACT_LABEL, "反应种属")
+    apps = _norm_multi(payload.get("applications"), AB_APP_LABEL, "应用")
+    note = str(payload.get("note") or "").strip()
+    with tx() as conn:
+        box = conn.execute("SELECT * FROM freeze_boxes WHERE id=?", (bid,)).fetchone()
+        if not box:
+            raise ValueError("盒子不存在")
+        if freeze_kind(box["kind"]) != "ab":
+            raise ValueError("只有抗体库支持编辑抗体信息")
+        total = int(box["n_rows"] or 9) * int(box["n_cols"] or 9)
+        if not (1 <= slot <= total):
+            raise ValueError(f"格位超出范围（1~{total}）")
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM freeze_events WHERE box_id=? AND slot_no=?",
+            (bid, slot)).fetchone()[0]
+        if not cnt:
+            raise ValueError("这一格还没有入库记录，请先入库")
+        conn.execute(
+            "UPDATE freeze_events SET cell_name=?, passage=?, source=?, "
+            "react_species=?, applications=? WHERE box_id=? AND slot_no=?",
+            (cell, passage, source, _join_keys(react), _join_keys(apps), bid, slot))
+        conn.execute(
+            "UPDATE freeze_events SET note=? WHERE box_id=? AND slot_no=? AND action='in'",
+            (note, bid, slot))
+        _recalc_slot(conn, bid, slot, "ab")
     return True
 
 
@@ -3262,4 +3360,208 @@ def freeze_event_kind(eid: int) -> str | None:
         row = conn.execute(
             "SELECT b.kind FROM freeze_events e JOIN freeze_boxes b ON b.id=e.box_id "
             "WHERE e.id=?", (int(eid),)).fetchone()
+    return freeze_kind(row["kind"]) if row else None
+
+
+# ================================================================ 细胞字典
+# （2026-12-16 用户要求）
+#   · 把「英文简称（BMSC / A549 / Raw264.7…）」和「中文全称 + 来源」解耦：
+#     格位 / 流水里仍只存简称（cell_name），网格上继续保持短名不换行；
+#     中文全称在展示时按简称（忽略大小写）查字典补上 —— 改一处字典，
+#     所有在库格位、搜索、格子详情立刻跟着变，不用动任何一条流水。
+#   · 来源（细胞=人源…；抗体=宿主种属）字典里有值时，会**同步写回**该简称
+#     在对应库里所有流水的 source（历史 + 在库都同步）——改一处全库生效；
+#     来源留空 = 不同步，保留各条流水自己的来源。
+#   · 新登记冻存 / 入库流水时如果没选来源，后端会自动用字典里的来源兜底；
+#     前端也会在输入简称时实时提示全称并自动选好来源。
+# 说明：**只有细胞冻存有字典**（2026-12-16 用户确认）—— 抗体库一个抗体只会占一个格位，
+# 不存在「同一抗体散落在多格、需要改一处全库同步」的场景，所以抗体库不再提供字典。
+# 表里保留了 kind 列（历史兼容），但所有字典读写只接受 kind=cell；初始化时清理老抗体词条。
+def _dict_code_key(code) -> str:
+    """字典匹配键：去空格 + 忽略大小写（BMSC / bmsc / Bmsc 视为同一简称）。"""
+    return str(code or "").strip().casefold()
+
+
+def _freeze_dict_public(row, kind: str = "cell") -> dict:
+    d = dict(row)
+    k = freeze_kind(d.get("kind") or kind)
+    src = d.get("source") or ""
+    return {
+        "id": d["id"],
+        "kind": k,
+        "code": d.get("code") or "",
+        "full_name": d.get("full_name") or "",
+        "source": src,
+        "source_label": SOURCE_LABEL_BY_KIND[k].get(src, src),
+        "note": d.get("note") or "",
+        "created_at": d.get("created_at") or "",
+        "updated_at": d.get("updated_at") or "",
+    }
+
+
+def _dict_map(conn, kind: str) -> dict:
+    """{简称.casefold(): 词条} —— 仅在已打开的连接里用，给展示层补全称。"""
+    if freeze_kind(kind) != "cell":
+        return {}      # 抗体库没有字典
+    rows = conn.execute("SELECT * FROM freeze_dict WHERE kind='cell' ORDER BY id").fetchall()
+    return {_dict_code_key(r["code"]): _freeze_dict_public(r, "cell") for r in rows}
+
+
+def _dict_source(conn, kind: str, code: str) -> str:
+    """按简称查字典里的来源（没有登记 / 没填来源返回空串）。只有细胞库有字典。"""
+    if freeze_kind(kind) != "cell":
+        return ""
+    key = _dict_code_key(code)
+    if not key:
+        return ""
+    for k2, e in _dict_map(conn, kind).items():
+        if k2 == key:
+            return e.get("source") or ""
+    return ""
+
+
+def _sync_dict_source(conn, kind: str, code: str, source: str) -> int:
+    """把字典来源同步到该简称在该库里的全部流水。返回被改动的流水条数。"""
+    if freeze_kind(kind) != "cell":
+        return 0
+    if not source:
+        return 0
+    k = "cell"
+    key = _dict_code_key(code)
+    rows = conn.execute(
+        "SELECT e.id, e.cell_name, e.source FROM freeze_events e "
+        "JOIN freeze_boxes b ON b.id=e.box_id WHERE b.kind=?", (k,)).fetchall()
+    ids = [int(r["id"]) for r in rows
+           if _dict_code_key(r["cell_name"]) == key and (r["source"] or "") != source]
+    if ids:
+        conn.executemany("UPDATE freeze_events SET source=? WHERE id=?",
+                         [(source, i) for i in ids])
+    return len(ids)
+
+
+def list_freeze_dict(kind: str = "cell") -> list:
+    """细胞字典词条列表（抗体库没有字典，传 ab 返回空表）。"""
+    if freeze_kind(kind) != "cell":
+        return []
+    with tx() as conn:
+        rows = conn.execute(
+            "SELECT * FROM freeze_dict WHERE kind='cell' ORDER BY code COLLATE NOCASE, id"
+        ).fetchall()
+    return [_freeze_dict_public(r, "cell") for r in rows]
+
+
+def list_freeze_used_names(kind: str = "cell") -> list:
+    """细胞库里出现过的简称（在库格位 + 历史流水），带回当前在库格数。
+
+    字典弹窗用它把「已经冻存过但还没进字典」的简称也列出来，直接补全称 / 来源。
+    抗体库没有字典，传 ab 返回空表。
+    """
+    k = freeze_kind(kind)
+    if k != "cell":
+        return []
+    with tx() as conn:
+        # 在库格位按当前名字计数（同名不同大小写最后在 Python 里合并）
+        stored = conn.execute(
+            "SELECT TRIM(s.cell_name) AS name, COUNT(*) AS n "
+            "FROM freeze_slots s JOIN freeze_boxes b ON b.id=s.box_id "
+            "WHERE b.kind=? AND s.status='stored' AND TRIM(COALESCE(s.cell_name,''))<>'' "
+            "GROUP BY TRIM(s.cell_name)", (k,)).fetchall()
+        hist = conn.execute(
+            "SELECT TRIM(e.cell_name) AS name FROM freeze_events e "
+            "JOIN freeze_boxes b ON b.id=e.box_id "
+            "WHERE b.kind=? AND TRIM(COALESCE(e.cell_name,''))<>'' "
+            "GROUP BY TRIM(e.cell_name)", (k,)).fetchall()
+    names, counts = {}, {}
+    for r in stored:
+        key = _dict_code_key(r["name"])
+        names.setdefault(key, r["name"])
+        counts[key] = counts.get(key, 0) + int(r["n"] or 0)
+    for r in hist:
+        key = _dict_code_key(r["name"])
+        names.setdefault(key, r["name"])
+        counts.setdefault(key, 0)
+    out = [{"code": names[key], "stored": counts.get(key, 0)} for key in names]
+    out.sort(key=lambda x: x["code"].casefold())
+    return out
+
+
+def create_freeze_dict(kind: str, payload: dict) -> dict:
+    """新增细胞字典词条：简称不能和同库已有词条重复（忽略大小写）。"""
+    k = freeze_kind(kind)
+    if k != "cell":
+        raise ValueError("抗体库不需要字典，只有细胞冻存有细胞字典")
+    code = str(payload.get("code") or "").strip()
+    if not code:
+        raise ValueError("请填写简称（如 BMSC / A549）")
+    if len(code) > 60:
+        raise ValueError("简称太长了（最多 60 字）")
+    full_name = str(payload.get("full_name") or "").strip()
+    if len(full_name) > 120:
+        raise ValueError("中文全称太长了（最多 120 字）")
+    source = _freeze_norm_source(payload.get("source"), k)
+    note = str(payload.get("note") or "").strip()
+    now = _now()
+    with tx() as conn:
+        rows = conn.execute("SELECT code FROM freeze_dict WHERE kind=?", (k,)).fetchall()
+        if any(_dict_code_key(r["code"]) == _dict_code_key(code) for r in rows):
+            raise ValueError(f"字典里已经有「{code}」了")
+        cur = conn.execute(
+            "INSERT INTO freeze_dict(kind, code, full_name, source, note, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?)", (k, code, full_name, source, note, now, now))
+        did = cur.lastrowid
+        _sync_dict_source(conn, k, code, source)
+        row = conn.execute("SELECT * FROM freeze_dict WHERE id=?", (did,)).fetchone()
+    return _freeze_dict_public(row, k)
+
+
+def update_freeze_dict(did: int, payload: dict):
+    """改词条：简称不可改（格位按简称匹配，改了等于换了一个词）。
+
+    只传了哪些字段就改哪些；来源有值就同步回该简称在库里的全部流水。
+    """
+    with tx() as conn:
+        row = conn.execute("SELECT * FROM freeze_dict WHERE id=?", (int(did),)).fetchone()
+        if not row:
+            return None
+        k = freeze_kind(row["kind"])
+        if k != "cell":
+            raise ValueError("抗体库不需要字典，只有细胞冻存有细胞字典")
+        code = row["code"] or ""
+        sets, args = [], []
+        if "full_name" in payload:
+            full_name = str(payload.get("full_name") or "").strip()
+            if len(full_name) > 120:
+                raise ValueError("中文全称太长了（最多 120 字）")
+            sets.append("full_name=?")
+            args.append(full_name)
+        source = row["source"] or ""
+        if "source" in payload:
+            source = _freeze_norm_source(payload.get("source"), k)
+            sets.append("source=?")
+            args.append(source)
+        if "note" in payload:
+            sets.append("note=?")
+            args.append(str(payload.get("note") or "").strip())
+        if not sets:
+            return _freeze_dict_public(row, k)
+        sets.append("updated_at=?")
+        args.append(_now())
+        args.append(int(did))
+        conn.execute(f"UPDATE freeze_dict SET {', '.join(sets)} WHERE id=?", args)
+        if "source" in payload:
+            _sync_dict_source(conn, k, code, source)
+        new = conn.execute("SELECT * FROM freeze_dict WHERE id=?", (int(did),)).fetchone()
+    return _freeze_dict_public(new, k)
+
+
+def delete_freeze_dict(did: int) -> bool:
+    """删词条：只删字典本身，格位 / 流水不受影响（简称仍在，只是不再显示中文全称）。"""
+    with tx() as conn:
+        return conn.execute("DELETE FROM freeze_dict WHERE id=?", (int(did),)).rowcount > 0
+
+
+def freeze_dict_kind(did: int) -> str | None:
+    """词条属于哪个库（鉴权用）；不存在返回 None。"""
+    with tx() as conn:
+        row = conn.execute("SELECT kind FROM freeze_dict WHERE id=?", (int(did),)).fetchone()
     return freeze_kind(row["kind"]) if row else None

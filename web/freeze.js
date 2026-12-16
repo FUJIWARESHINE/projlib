@@ -38,6 +38,10 @@ const FZ = {
   searchBusy: false,
   searchSeq: 0,
   focusTimer: 0,       // 定位高亮的收尾定时器（连续点多次只留最后一个）
+  dict: {},            // 字典：{简称小写 → 词条}，用于把简称映射成中文全称 / 来源
+  dictList: [],        // 当前库的字典词条（有序）
+  dictUsed: [],        // 当前库出现过的简称（含未登记的）
+  dictSources: [],     // 字典里的来源选项（细胞=人源…；抗体=宿主种属）
 };
 
 /* 两类库的界面文案。后端 FREEZE_KINDS 里也有同一份（接口按 kind 返回），
@@ -57,6 +61,8 @@ const FZ_UI = {
     passagePh: "如 P3",
     tankLabel: "液氮罐（可选）",
     tankPh: "例如 1 号罐",
+    dictLabel: "细胞字典",
+    dictFullLabel: "中文全称",
   },
   ab: {
     key: "ab",
@@ -72,6 +78,7 @@ const FZ_UI = {
     passagePh: "如 GR3456789-1",
     tankLabel: "存放位置（可选）",
     tankPh: "例如 4℃ 冰箱 A 层",
+    // 抗体库没有字典（一个抗体只占一格）
   },
 };
 
@@ -95,14 +102,40 @@ function fzIsVol(kind) {
   return (kind || FZ.kind) === "ab";
 }
 
+/* ------------------------------------------------ 字典（简称 → 中文全称 + 来源）
+   格位 / 流水里只存简称（BMSC / A549…），中文全称与来源统一由字典提供：
+     · 展示时按简称（忽略大小写）查字典，改一处字典全库立即生效；
+     · 登记新流水时输入简称，自动提示中文全称并把来源选好；
+     · 后端在字典保存来源时，也会同步写回该简称在库里的全部流水。 */
+function fzKey(s) {
+  return String(s || "").trim().toLowerCase();
+}
+function fzDictFor(name) {
+  const key = fzKey(name);
+  return key ? (FZ.dict[key] || null) : null;
+}
+function fzDictFull(name) {
+  const e = fzDictFor(name);
+  return (e && e.full_name) || "";
+}
+function fzApplyDict(list) {
+  FZ.dictList = list || [];
+  FZ.dict = {};
+  FZ.dictList.forEach((e) => {
+    const k = fzKey(e.code);
+    if (k) FZ.dict[k] = e;
+  });
+}
+
 /* ------------------------------------------------ 多选下拉（应用）
    原生 <select multiple> 又丑又难用（Ctrl 才能多选），这里做成
    「按钮 + 勾选面板」：按钮显示已选项，点开逐项勾，值从勾选框读。 */
-function fzMultiHtml(id, opts, selected) {
+function fzMultiHtml(id, opts, selected, disabled) {
   const sel = new Set(selected || []);
+  const dis = disabled ? " disabled" : "";
   const text = opts.filter((o) => sel.has(o.key)).map((o) => o.label).join("、");
   return `<div class="fz-ms" id="${esc(id)}">
-    <button type="button" class="input fz-ms-btn" data-ms-btn
+    <button type="button" class="input fz-ms-btn" data-ms-btn${dis}
       aria-haspopup="true" aria-expanded="false">
       <span class="fz-ms-text${text ? "" : " is-empty"}">${esc(text || "（不选）")}</span>
       <svg class="fz-ms-car" width="14" height="14" viewBox="0 0 24 24" fill="none"
@@ -111,7 +144,7 @@ function fzMultiHtml(id, opts, selected) {
     </button>
     <div class="fz-ms-menu" hidden>
       ${opts.map((o) => `<label class="fz-ms-opt" data-k="${esc(o.key)}">
-        <input type="checkbox" value="${esc(o.key)}"${sel.has(o.key) ? " checked" : ""}>
+        <input type="checkbox" value="${esc(o.key)}"${sel.has(o.key) ? " checked" : ""}${dis}>
         <span>${esc(o.label)}</span></label>`).join("")}
     </div>
   </div>`;
@@ -189,6 +222,9 @@ async function fzView(root, kind) {
             <div class="fz-search-res" id="fzSearchRes" hidden></div>
           </div>
           <button class="btn btn-ghost btn-sm" id="fzReload">刷新</button>
+          ${FZ.kind === "cell" ? `
+          <button class="btn btn-ghost btn-sm" id="fzDictBtn"
+            title="细胞字典：维护简称对应的中文全称和来源">${esc(cfg.dictLabel)}</button>` : ""}
           <button class="btn btn-primary btn-sm" id="fzCreateBox"${canWrite ? "" : " disabled"}
             title="${canWrite ? "新建一个" + esc(cfg.boxNoun) : "当前账号没有" + esc(cfg.title) + "的写权限"}">新建盒子</button>
         </div>
@@ -203,6 +239,8 @@ async function fzView(root, kind) {
 
   $("#fzReload").addEventListener("click", () => fzLoad(true));
   $("#fzCreateBox").addEventListener("click", fzNewBoxDialog);
+  const dictBtn = $("#fzDictBtn");
+  if (dictBtn) dictBtn.addEventListener("click", fzDictDialog);
   fzBindSearch();
   fzBindGlobal();
   await fzLoad();
@@ -260,6 +298,7 @@ async function fzLoad(notify = false) {
   FZ.sources = d.sources || [];
   FZ.reactOpts = d.react_species || [];
   FZ.appOpts = d.applications || [];
+  fzApplyDict(d.dict || []);
   // 盒子被删 / 换了一批 → 选中集合作废，免得批量操作打到别的盒子
   if (!FZ.boxes.some((b) => b.id === FZ.active)) {
     FZ.active = 0;
@@ -449,12 +488,13 @@ function fzCellsHtml(box) {
   return (box.slots || []).map((s) => {
     const on = s.status === "stored";
     const name = s.cell_name || "";
+    const full = fzDictFull(name);
     const sel = FZ.sel.has(s.slot_no) ? " is-sel" : "";
     if (vol) {
       // 抗体库：编号在左上，抗体名贴右上（长名省略），**剩余体积居中放大** —— 一格主要就看这个数
       const remain = on ? fzVol(s.remaining) : "";
       const low = on && Number(s.remaining) <= 10 ? " low" : "";
-      const label = `第 ${s.slot_no} 格 · ${on ? `剩余 ${remain} μl` : "空闲"}${name ? " · " + name : ""}`;
+      const label = `第 ${s.slot_no} 格 · ${on ? `剩余 ${remain} μl` : "空闲"}${name ? " · " + name : ""}${on && full ? "（" + full + "）" : ""}`;
       return `<button class="fz-cell fz-cell-vol${on ? " is-on" : ""}${low}${sel}" data-box="${box.id}"
         data-slot="${s.slot_no}" aria-label="${esc(label)}" title="${esc(label)}">
         <span class="fz-no">${s.slot_no}</span>
@@ -462,7 +502,7 @@ function fzCellsHtml(box) {
         ${on && name ? `<span class="fz-cell-name">${esc(name)}</span>` : ""}
       </button>`;
     }
-    const label = `第 ${s.slot_no} 格 · ${on ? "在库" : "空闲"}${name ? " · " + name : ""}`;
+    const label = `第 ${s.slot_no} 格 · ${on ? "在库" : "空闲"}${name ? " · " + name : ""}${on && full ? "（" + full + "）" : ""}`;
     return `<button class="fz-cell${on ? " is-on" : ""}${sel}" data-box="${box.id}"
       data-slot="${s.slot_no}" aria-label="${esc(label)}" title="${esc(label)}">
       <span class="fz-no">${s.slot_no}</span>
@@ -656,7 +696,8 @@ function fzBatchDialog(action) {
           <div class="field"><label>日期</label>
             <input class="input" type="date" id="fzBDate" value="${fzToday()}"></div>
           <div class="field"><label>${esc(cfg.itemNoun)}名称${isIn || !vol ? "" : ' <span style="color:var(--text3);font-weight:400">（可不填）</span>'}</label>
-            <input class="input" id="fzBCell" placeholder="${esc(cfg.namePh)}" maxlength="60"></div>
+            <input class="input" id="fzBCell" placeholder="${esc(cfg.namePh)}" maxlength="60">
+            <div class="fz-dict-hint" id="fzBDictHint" hidden></div></div>
         </div>
         <div class="fz-row2">
           <div class="field"><label>${esc(cfg.passageLabel)}</label>
@@ -692,6 +733,7 @@ function fzBatchDialog(action) {
              <button class="btn btn-primary" id="fzBSubmit">写入 ${slots.length} 格</button>`,
     onMount: () => {
       fzBindMulti($("#modalRoot"));
+      fzBindDictAuto("#fzBCell", "#fzBDictHint", "#fzBSource", true);
       const btn = $("#fzBSubmit");
       if (btn) btn.addEventListener("click", () => fzSubmitBatch(action, slots, box.id));
       const cell = $("#fzBCell");
@@ -847,7 +889,7 @@ function fzRenderSearch() {
     <div class="fz-sr-list">
       ${items.map((it) => `
         <button class="fz-sr" data-gobox="${it.box_id}" data-goslot="${it.slot_no}">
-          <span class="fz-sr-cell">${esc(it.cell_name)}</span>
+          <span class="fz-sr-cell">${esc(it.cell_name)}${it.full_name ? `<span class="fz-sr-full">${esc(it.full_name)}</span>` : ""}</span>
           ${vol ? `<span class="fz-sr-vol">剩余 <b>${fzVol(it.remaining)}</b> μl</span>` : ""}
           <span class="fz-sr-meta">
             <b>${esc(it.box_name)}</b> · 第 ${it.slot_no} 格${
@@ -920,6 +962,9 @@ async function fzFetchSlot(boxId, slotNo) {
 function fzSlotHtml(box, slotNo, events, editEv) {
   const cur = (box.slots || []).find((s) => s.slot_no === slotNo) || { status: "", cell_name: "", remaining: 0 };
   const on = cur.status === "stored";
+  const curDict = fzDictFor(cur.cell_name);
+  const curFull = (curDict && curDict.full_name) || cur.full_name || "";
+  const curSrcLabel = (curDict && curDict.source_label) || "";
   const canWrite = fzCanEdit();
   const cfg = FZ.cfg || FZ_UI.cell;
   const vol = fzIsVol();
@@ -929,38 +974,124 @@ function fzSlotHtml(box, slotNo, events, editEv) {
   // 历史记录里可能还有已停用的「取用 / 废弃」（2026-12-10 晚删除这两个动作）。
   // 编辑这类老记录时下拉必须临时保留它并提示改选，否则选不出原值、保存也会被后端拒。
   const legacyAct = editing && !FZ.actions.some((a) => a.key === ev.action);
+  const inKey = FZ.actions[0] ? FZ.actions[0].key : "freeze";
+  const outKey = FZ.actions[1] ? FZ.actions[1].key : "thaw";
   const actionOpts = (legacyAct
     ? `<option value="${esc(ev.action)}" selected>${esc(ev.action_label || ev.action)}（请改选）</option>`
     : "") + FZ.actions.map((a) => {
-    const inKey = FZ.actions[0] ? FZ.actions[0].key : "freeze";
-    const outKey = FZ.actions[1] ? FZ.actions[1].key : "thaw";
     const dflt = editing
       ? (!legacyAct && a.key === ev.action)
       : (on ? a.key === outKey : a.key === inKey);
     return `<option value="${esc(a.key)}"${dflt ? " selected" : ""}>${esc(a.label)}</option>`;
   }).join("");
-  // 抗体库：新建「取用」时，宿主 / 反应种属 / 应用 / 批号默认沿用该格最近一条「入库」，
-  // 一支抗体取用几十次也不用每次重选（要改照样能改）。
-  const base = (vol && !editing) ? (events.find((e) => e.action === "in") || {}) : {};
+
+  // 抗体库：默认动作（新记录：在库→取用 / 空闲→入库；编辑：沿用原动作）
+  const initAct = editing ? (legacyAct ? "" : ev.action) : (on ? outKey : inKey);
+  // ★ 抗体库详情分两块（2026-12-16 用户要求）：
+  //   · 第一部分「抗体固有属性」：名称 / 批号 / 宿主种属 / 反应种属 / 应用 / 说明，
+  //     **只有入库时可填写**；取用时整块只读，显示该抗体最近一次入库的信息；
+  //   · 第二部分「操作属性」：动作 / 日期 / 体积 / 操作人，一直可填写。
+  const lockProps = vol && initAct !== inKey;
+  const lastIn = vol ? (events.find((e) => e.action === "in") || {}) : {};
+  const base = (vol && !editing) ? lastIn : {};
+  const pCell = lockProps
+    ? (lastIn.cell_name || (editing ? ev.cell_name : cur.cell_name) || "")
+    : ((editing ? ev.cell_name : cur.cell_name) || "");
+  const pPassage = lockProps
+    ? (lastIn.passage || (editing ? ev.passage : "") || "")
+    : ((ev.passage || base.passage || "") || "");
+  const pSource = lockProps
+    ? (lastIn.source || (editing ? ev.source : "") || "")
+    : ((ev.source || base.source || "") || "");
+  const reactSel = lockProps
+    ? (lastIn.react_species || (editing ? ev.react_species : []) || [])
+    : ((ev.react_species && ev.react_species.length) ? ev.react_species : (base.react_species || []));
+  const appsSel = lockProps
+    ? (lastIn.applications || (editing ? ev.applications : []) || [])
+    : ((ev.applications && ev.applications.length) ? ev.applications : (base.applications || []));
+  const pNote = lockProps
+    ? (lastIn.note || (editing ? ev.note : "") || "")
+    : ((editing ? ev.note : "") || "");
+  // 取用时被锁定的固有属性快照：动作从入库切回取用时就靠它把整块内容还原
+  if (vol) {
+    FZ.abBase = {
+      cell: lastIn.cell_name || (editing ? ev.cell_name : cur.cell_name) || "",
+      passage: lastIn.passage || (editing ? ev.passage : "") || "",
+      source: lastIn.source || (editing ? ev.source : "") || "",
+      react: (lastIn.react_species || (editing ? ev.react_species : []) || []).slice(),
+      apps: (lastIn.applications || (editing ? ev.applications : []) || []).slice(),
+      note: lastIn.note || (editing ? ev.note : "") || "",
+    };
+  }
   const sourceOpts = ['<option value="">（不填）</option>'].concat(
     FZ.sources.map((s) => `<option value="${esc(s.key)}"${
-      s.key === (ev.source || base.source || "") ? " selected" : ""}>${esc(s.label)}</option>`)
+      s.key === pSource ? " selected" : ""}>${esc(s.label)}</option>`)
   ).join("");
-  const reactSel = (ev.react_species && ev.react_species.length
-    ? ev.react_species : (base.react_species || []));
-  const appsSel = ev.applications && ev.applications.length
-    ? ev.applications : (base.applications || []);
+  const disAttr = lockProps ? " disabled" : "";
 
   const body = `
     <div class="fz-slot-head">
       <span class="fz-flag${on ? " on" : ""}">${on ? "在库" : "空闲"}</span>
-      ${on && cur.cell_name ? `<span class="fz-slot-cell">${esc(cur.cell_name)}</span>` : ""}
+      ${on && cur.cell_name ? `<span class="fz-slot-cell">${esc(cur.cell_name)}${curFull ? `<span class="fz-slot-full">${esc(curFull)}</span>` : ""}${curSrcLabel ? `<span class="fz-src">${esc(curSrcLabel)}</span>` : ""}</span>` : ""}
       ${vol ? `<span class="fz-slot-rem${on ? " on" : ""}">剩余 <b>${fzVol(cur.remaining)}</b> μl</span>` : ""}
       ${editing ? '<span class="fz-editing">正在修改一条记录</span>' : ""}
       <span class="fz-slot-tip">共 ${events.length} 条记录</span>
     </div>
 
-    ${canWrite ? `
+    ${canWrite ? (vol ? `
+    <div class="fz-form fz-form-ab">
+      <div class="fz-form-sec${lockProps ? " is-locked" : ""}" id="fzEvPropsSec">
+        <div class="fz-sec-head">
+          <span class="fz-sec-title">抗体</span>
+          <span class="fz-sec-acts" id="fzEvPropsActs">
+            <button type="button" class="btn btn-ghost btn-sm" id="fzEvPropsEdit"${lockProps ? "" : " hidden"}>编辑</button>
+            <button type="button" class="btn btn-primary btn-sm" id="fzEvPropsSave" hidden>保存</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="fzEvPropsCancel" hidden>取消</button>
+          </span>
+        </div>
+        <div class="fz-row2">
+          <div class="field"><label>抗体名称</label>
+            <input class="input" id="fzEvCell" value="${esc(pCell)}"
+              placeholder="${esc(cfg.namePh)}" maxlength="60"${disAttr}></div>
+          <div class="field"><label>批号</label>
+            <input class="input" id="fzEvPassage" value="${esc(pPassage)}"
+              placeholder="${esc(cfg.passagePh)}" maxlength="20"${disAttr}></div>
+        </div>
+        <div class="fz-row2">
+          <div class="field"><label>宿主种属</label>
+            <select class="select" id="fzEvSource"${disAttr}>${sourceOpts}</select></div>
+          <div class="field"><label>反应种属（可多选）</label>
+            ${fzMultiHtml("fzEvReact", FZ.reactOpts, reactSel, lockProps)}</div>
+        </div>
+        <div class="fz-row2">
+          <div class="field"><label>应用（可多选）</label>
+            ${fzMultiHtml("fzEvApps", FZ.appOpts, appsSel, lockProps)}</div>
+          <div class="field"><label>说明</label>
+            <input class="input" id="fzEvNote" value="${esc(pNote)}"
+              placeholder="可不填" maxlength="120"${disAttr}></div>
+        </div>
+      </div>
+      <div class="fz-form-sec" id="fzEvOpSec">
+        <div class="fz-sec-head">
+          <span class="fz-sec-title">操作</span>
+        </div>
+        <div class="fz-row2">
+          <div class="field"><label>动作</label>
+            <select class="select" id="fzEvAction">${actionOpts}</select></div>
+          <div class="field"><label>日期</label>
+            <input class="input" type="date" id="fzEvDate" value="${esc(ev.date || fzToday())}"></div>
+        </div>
+        <div class="fz-row2">
+          <div class="field"><label>体积（μl）</label>
+            <input class="input" id="fzEvVolume" type="number" min="0" step="0.1" inputmode="decimal"
+              value="${esc(editing ? fzVol(ev.volume) : "")}"
+              placeholder="${on ? `剩余 ${fzVol(cur.remaining)} μl` : "如 100"}"></div>
+          <div class="field"><label>操作人</label>
+            <input class="input" id="fzEvPerson" value="${esc(editing ? ev.person : personLabel(state.me))}"
+              maxlength="40"></div>
+        </div>
+      </div>
+    </div>` : `
     <div class="fz-form">
       <div class="fz-row2">
         <div class="field"><label>动作</label>
@@ -971,33 +1102,19 @@ function fzSlotHtml(box, slotNo, events, editEv) {
       <div class="fz-row2">
         <div class="field"><label>${esc(cfg.itemNoun)}名称</label>
           <input class="input" id="fzEvCell" value="${esc(editing ? ev.cell_name : cur.cell_name)}"
-            placeholder="${esc(cfg.namePh)}" maxlength="60"></div>
+            placeholder="${esc(cfg.namePh)}" maxlength="60">
+          <div class="fz-dict-hint" id="fzEvDictHint" hidden></div></div>
+        <div class="field"><label>来源</label>
+          <select class="select" id="fzEvSource">${sourceOpts}</select></div>
+      </div>
+      <div class="fz-row2">
         <div class="field"><label>${esc(cfg.passageLabel)}</label>
           <input class="input" id="fzEvPassage" value="${esc(ev.passage || base.passage || "")}"
             placeholder="${esc(cfg.passagePh)}" maxlength="20"></div>
-      </div>
-      ${vol ? `
-      <div class="fz-row2">
-        <div class="field"><label>宿主种属</label>
-          <select class="select" id="fzEvSource">${sourceOpts}</select></div>
-        <div class="field"><label>反应种属（可多选）</label>
-          ${fzMultiHtml("fzEvReact", FZ.reactOpts, reactSel)}</div>
-      </div>
-      <div class="fz-row2">
-        <div class="field"><label>应用（可多选）</label>
-          ${fzMultiHtml("fzEvApps", FZ.appOpts, appsSel)}</div>
-        <div class="field"><label>体积（μl）</label>
-          <input class="input" id="fzEvVolume" type="number" min="0" step="0.1" inputmode="decimal"
-            value="${esc(editing ? fzVol(ev.volume) : "")}"
-            placeholder="${on ? `剩余 ${fzVol(cur.remaining)} μl` : "如 100"}"></div>
-      </div>` : `
-      <div class="fz-row2">
-        <div class="field"><label>来源</label>
-          <select class="select" id="fzEvSource">${sourceOpts}</select></div>
         <div class="field"><label>活率（复苏时填）</label>
           <input class="input" id="fzEvViability" value="${esc(ev.viability || "")}"
             placeholder="如 92%" maxlength="20"></div>
-      </div>`}
+      </div>
       <div class="fz-row2">
         <div class="field"><label>操作人</label>
           <input class="input" id="fzEvPerson" value="${esc(editing ? ev.person : personLabel(state.me))}"
@@ -1006,7 +1123,7 @@ function fzSlotHtml(box, slotNo, events, editEv) {
           <input class="input" id="fzEvNote" value="${esc(ev.note || "")}"
             placeholder="可不填" maxlength="120"></div>
       </div>
-    </div>` : `<div class="fz-hint">${esc(cfg.title)}：当前账号只能查看，不能记录${esc(cfg.inLabel)} / ${esc(cfg.outLabel)}。</div>`}
+    </div>`) : `<div class="fz-hint">${esc(cfg.title)}：当前账号只能查看，不能记录${esc(cfg.inLabel)} / ${esc(cfg.outLabel)}。</div>`}
 
     <div class="fz-hist">
       <h4>${vol ? "入库 / 取用记录" : "存取记录"}</h4>
@@ -1033,6 +1150,15 @@ function fzBindSlot(boxId, slotNo, events, editEv) {
     modal.dataset.fzslot = String(slotNo);
   }
   fzBindMulti(root);       // 应用多选下拉（就地刷新后节点会换，得重新绑）
+  fzBindDictAuto("#fzEvCell", "#fzEvDictHint", "#fzEvSource", !editEv);
+  if (fzIsVol()) {
+    const actSel = root.querySelector("#fzEvAction");
+    if (actSel) {
+      actSel.addEventListener("change", () => fzSyncAbPropsLock(root));
+      fzBindAbProps(root, boxId, slotNo);
+      fzSyncAbPropsLock(root);     // 按动作同步「抗体」栏的只读 / 可编辑（幂等）
+    }
+  }
   const save = root.querySelector("#fzEvSave");
   if (save) save.addEventListener("click", () => fzSubmitEvent(boxId, slotNo, editEv));
   const cancel = root.querySelector("#fzEvCancel");
@@ -1051,6 +1177,145 @@ function fzBindSlot(boxId, slotNo, events, editEv) {
     el.dataset.fzBoundClose = "1";
     el.addEventListener("click", closeModal);
   });
+}
+
+/* 抗体库：动作切到「取用」时锁住第一部分「抗体」并还原为最近一次入库的信息；
+   切回「入库」时解锁可编辑。另有「编辑」按钮 —— 就算取用时/首次入库写错了，
+   也能点编辑改抗体信息（保存时走 PUT .../slots/<n>/props 写回该格全部流水）。 */
+function fzSetMultiSelected(id, keys) {
+  const box = document.getElementById(id);
+  if (!box) return;
+  const set = new Set(keys || []);
+  box.querySelectorAll("input[type=checkbox]").forEach((i) => { i.checked = set.has(i.value); });
+  const picked = [...box.querySelectorAll("input:checked")].map((i) => {
+    const lab = box.querySelector(`label[data-k="${i.value}"]`);
+    return lab ? lab.textContent.trim() : i.value;
+  });
+  const t = box.querySelector(".fz-ms-text");
+  if (t) {
+    t.textContent = picked.join("、") || "（不选）";
+    t.classList.toggle("is-empty", !picked.length);
+  }
+}
+
+/* 把「抗体」一栏恢复成最近一次入库的内容（取消编辑 / 切回取用时用）。 */
+function fzRestoreAbBase(root) {
+  if (!FZ.abBase) return;
+  const setVal = (q, v) => { const el = root.querySelector(q); if (el) el.value = v || ""; };
+  setVal("#fzEvCell", FZ.abBase.cell);
+  setVal("#fzEvPassage", FZ.abBase.passage);
+  setVal("#fzEvSource", FZ.abBase.source);
+  setVal("#fzEvNote", FZ.abBase.note);
+  fzSetMultiSelected("fzEvReact", FZ.abBase.react);
+  fzSetMultiSelected("fzEvApps", FZ.abBase.apps);
+}
+
+/* 收集「抗体」一栏当前填的值（保存抗体信息 / 提交表单共用）。 */
+function fzAbPropsPayload(root) {
+  return {
+    cell_name: ((root.querySelector("#fzEvCell") || {}).value || "").trim(),
+    passage: ((root.querySelector("#fzEvPassage") || {}).value || "").trim(),
+    source: (root.querySelector("#fzEvSource") || {}).value || "",
+    react_species: fzMultiValue("fzEvReact"),
+    applications: fzMultiValue("fzEvApps"),
+    note: ((root.querySelector("#fzEvNote") || {}).value || "").trim(),
+  };
+}
+
+/* 切换「抗体」一栏的只读 / 可编辑（字段本身 + 多选按钮）。 */
+function fzSetAbPropsEditable(root, editable) {
+  const sec = root.querySelector("#fzEvPropsSec");
+  if (!sec) return;
+  sec.classList.toggle("is-locked", !editable);
+  sec.querySelectorAll("input, select, textarea").forEach((el) => { el.disabled = !editable; });
+  sec.querySelectorAll(".fz-ms").forEach((ms) => {
+    const btn = ms.querySelector("[data-ms-btn]");
+    const menu = ms.querySelector(".fz-ms-menu");
+    if (btn) btn.disabled = !editable;
+    if (menu && !editable) menu.hidden = true;
+  });
+}
+
+/* 栏目右上角按钮：locked=显示「编辑」；manual=编辑中显示「保存 / 取消」；open=入库可写无按钮。 */
+function fzSetAbPropsBtns(root, mode) {
+  const edit = root.querySelector("#fzEvPropsEdit");
+  const save = root.querySelector("#fzEvPropsSave");
+  const cancel = root.querySelector("#fzEvPropsCancel");
+  if (edit) edit.hidden = mode !== "locked";
+  if (save) save.hidden = mode !== "manual";
+  if (cancel) cancel.hidden = mode !== "manual";
+}
+
+function fzSyncAbPropsLock(root) {
+  if (!fzIsVol()) return;
+  const sel = root.querySelector("#fzEvAction");
+  const sec = root.querySelector("#fzEvPropsSec");
+  if (!sel || !sec) return;
+  const inKey = FZ.actions[0] ? FZ.actions[0].key : "in";
+  const locked = sel.value !== inKey;
+  delete sec.dataset.manual;
+  if (locked) fzRestoreAbBase(root);
+  fzSetAbPropsEditable(root, !locked);
+  fzSetAbPropsBtns(root, locked ? "locked" : "open");
+}
+
+/* 「抗体」栏点编辑 / 保存 / 取消 */
+function fzBindAbProps(root, boxId, slotNo) {
+  if (!fzIsVol()) return;
+  const sec = root.querySelector("#fzEvPropsSec");
+  const edit = root.querySelector("#fzEvPropsEdit");
+  const save = root.querySelector("#fzEvPropsSave");
+  const cancel = root.querySelector("#fzEvPropsCancel");
+  if (!sec) return;
+  if (edit) edit.addEventListener("click", () => {
+    // 只有取用（锁定）时才会显示「编辑」
+    if (sec.dataset.manual === "1") return;
+    sec.dataset.manual = "1";
+    fzSetAbPropsEditable(root, true);
+    fzSetAbPropsBtns(root, "manual");
+    const cell = root.querySelector("#fzEvCell");
+    if (cell) cell.focus();
+  });
+  if (cancel) cancel.addEventListener("click", () => {
+    delete sec.dataset.manual;
+    fzRestoreAbBase(root);
+    fzSetAbPropsEditable(root, false);
+    fzSetAbPropsBtns(root, "locked");
+  });
+  if (save) save.addEventListener("click", async () => {
+    const payload = fzAbPropsPayload(root);
+    if (!payload.cell_name) {
+      toast("抗体名称不能为空", "error");
+      const cell = root.querySelector("#fzEvCell");
+      if (cell) cell.focus();
+      return;
+    }
+    save.disabled = true;
+    try {
+      await api(`/api/freeze/boxes/${boxId}/slots/${slotNo}/props`, { method: "PUT", body: payload });
+    } catch (e) {
+      toast(e.message, "error");
+      save.disabled = false;
+      return;
+    }
+    toast("已保存抗体信息");
+    await fzRefreshSlot(boxId, slotNo);
+    fzLoad();
+  });
+}
+
+/* 把当前「抗体」栏填写的内容写回该格全部流水（提交表单时若处于手动编辑态，先落这一步）。 */
+async function fzSaveAbPropsIfManual(root, boxId, slotNo) {
+  const sec = root.querySelector("#fzEvPropsSec");
+  if (!fzIsVol() || !sec || sec.dataset.manual !== "1") return true;
+  const payload = fzAbPropsPayload(root);
+  if (!payload.cell_name) {
+    toast("抗体名称不能为空", "error");
+    return false;
+  }
+  await api(`/api/freeze/boxes/${boxId}/slots/${slotNo}/props`, { method: "PUT", body: payload });
+  delete sec.dataset.manual;
+  return true;
 }
 
 async function fzOpenSlot(boxId, slotNo, editEv = null) {
@@ -1172,6 +1437,9 @@ async function fzSubmitEvent(boxId, slotNo, editEv = null) {
     return;
   }
   const inKey = FZ.actions[0] ? FZ.actions[0].key : "";
+  // 抗体库「取用」时固有属性（含说明）只读展示：新取用记录不把抗体说明写成操作说明；
+  // 编辑老的取用记录也保持它原来的说明，不跟着字典/最新入库变动。
+  if (vol && action !== inKey) payload.note = editEv ? (editEv.note || "") : "";
   if (action === inKey && !payload.cell_name) {
     toast(`${cfg.inLabel}要填${cfg.itemNoun}名称`, "error");
     $("#fzEvCell").focus();
@@ -1183,6 +1451,24 @@ async function fzSubmitEvent(boxId, slotNo, editEv = null) {
     return;
   }
   const btn = $("#fzEvSave");
+  // 点了「抗体」栏的编辑并改了内容才需要先保存抗体信息（写回全格流水）；
+  // 没点编辑（直接入库 / 直接取用）就照旧只提交本条操作记录。
+  if (vol) {
+    try {
+      const okProps = await fzSaveAbPropsIfManual($("#modalRoot"), boxId, slotNo);
+      if (!okProps) return;
+      // 手动编辑态下 payload 里的抗体信息以当前表单为准（已经 PUT 过，这里保持一致）
+      const p = fzAbPropsPayload($("#modalRoot"));
+      payload.cell_name = p.cell_name;
+      payload.passage = p.passage;
+      payload.source = p.source;
+      payload.react_species = p.react_species;
+      payload.applications = p.applications;
+    } catch (e) {
+      toast(e.message, "error");
+      return;
+    }
+  }
   if (btn) btn.disabled = true;
   try {
     if (editEv) {
@@ -1301,4 +1587,238 @@ function fzDeleteBox(box) {
       await fzLoad();
     })
     .catch((e) => toast(e.message, "error"));
+}
+
+/* ------------------------------------------------ 表单里输入简称时的字典提示
+   输入 / 改简称时实时查字典：在输入框下方显示中文全称 + 来源；
+   autoSource=true 时（新建记录 / 批量填写）顺手把来源下拉选成字典里的值。 */
+function fzBindDictAuto(inputSel, hintSel, sourceSel, autoSourceInit) {
+  const input = $(inputSel);
+  const hint = $(hintSel);
+  const source = $(sourceSel);
+  if (!input) return;
+  if (FZ.kind !== "cell") {      // 抗体库没有字典
+    if (hint) { hint.hidden = true; hint.textContent = ""; }
+    return;
+  }
+  const sync = (auto) => {
+    const e = fzDictFor(input.value);
+    if (hint) {
+      if (e && (e.full_name || e.source_label)) {
+        hint.hidden = false;
+        hint.innerHTML = `<b>${esc(e.full_name || "（未填中文全称）")}</b>${
+          e.source_label ? ` · ${esc(e.source_label)}` : ""}`;
+      } else {
+        hint.hidden = true;
+        hint.textContent = "";
+      }
+    }
+    if (auto && e && e.source && source) source.value = e.source;
+  };
+  sync(!!autoSourceInit);
+  input.addEventListener("input", () => sync(true));
+}
+
+/* ------------------------------------------------ 字典弹窗（细胞字典 / 抗体字典）
+   列出已登记词条（可改中文全称 / 来源，保存后全库生效）以及库内出现但尚未登记的简称
+   （直接填全称 / 来源登记即可）；底部还能手动新增一个尚未用过的简称。 */
+function fzDictDialog() {
+  if (FZ.kind !== "cell") return;     // 只有细胞冻存有字典
+  const cfg = FZ.cfg || FZ_UI.cell;
+  openModal({
+    title: cfg.dictLabel,
+    wide: true,
+    body: `<div id="fzDictBody"><div class="loading">加载中…</div></div>`,
+    footer: `<button class="btn btn-ghost" data-close>关闭</button>`,
+    onMount: () => { fzDictLoad(); },
+  });
+}
+
+async function fzDictLoad() {
+  const kind = FZ.kind;
+  let d;
+  try {
+    d = (await api(`/api/freeze/dict?kind=${encodeURIComponent(kind)}`)).data;
+  } catch (e) {
+    const body = $("#fzDictBody");
+    if (body) body.innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`;
+    return;
+  }
+  if (kind !== FZ.kind) return;
+  fzApplyDict(d.items || []);
+  FZ.dictUsed = d.used || [];
+  FZ.dictSources = d.sources || [];
+  const body = $("#fzDictBody");
+  if (!body) return;
+  body.innerHTML = fzDictHtml(d);
+  fzDictBind(body);
+}
+
+function fzDictSourceOptions(selected) {
+  return '<option value="">（不同步来源）</option>' + (FZ.dictSources || []).map((s) =>
+    `<option value="${esc(s.key)}"${s.key === (selected || "") ? " selected" : ""}>${esc(s.label)}</option>`
+  ).join("");
+}
+
+function fzDictHtml(d) {
+  const cfg = FZ.cfg || FZ_UI.cell;
+  const canWrite = fzCanEdit();
+  const kind = FZ.kind;
+  const items = d.items || [];
+  const used = d.used || [];
+  const reg = {};
+  items.forEach((e) => { reg[fzKey(e.code)] = true; });
+  const usedByKey = {};
+  used.forEach((u) => { usedByKey[fzKey(u.code)] = u; });
+  const pending = used.filter((u) => !reg[fzKey(u.code)]);
+  const srcLabel = kind === "ab" ? "宿主种属" : "来源";
+
+  const regRows = items.map((e) => {
+    const u = usedByKey[fzKey(e.code)];
+    return `
+      <div class="fz-dict-row" data-dict-row="${e.id}">
+        <span class="fz-dict-code">${esc(e.code)}${u && u.stored ? `<span class="fz-dict-n">${u.stored} 格在库</span>` : ""}</span>
+        <input class="input fz-dict-full" data-field="full_name" value="${esc(e.full_name)}"
+          placeholder="如 骨髓间充质干细胞" maxlength="120"${canWrite ? "" : " disabled"}>
+        <select class="select fz-dict-src" data-field="source"${canWrite ? "" : " disabled"}>
+          ${fzDictSourceOptions(e.source)}</select>
+        <span class="fz-dict-acts">${canWrite ? `
+          <button class="btn btn-primary btn-sm" data-dict-save="${e.id}" title="保存后立即应用到所有格位与历史流水">保存</button>
+          <button class="btn btn-ghost btn-sm" data-dict-del="${e.id}" title="只从字典移除，格位里的简称不受影响">移除</button>`
+          : `<span class="fz-dict-ro">已登记</span>`}</span>
+      </div>`;
+  }).join("");
+
+  const pendingRows = pending.map((u) => `
+      <div class="fz-dict-row fz-dict-pending" data-dict-new="${esc(u.code)}">
+        <span class="fz-dict-code">${esc(u.code)}<span class="fz-dict-badge">未登记</span>${
+          u.stored ? `<span class="fz-dict-n">${u.stored} 格在库</span>` : ""}</span>
+        <input class="input fz-dict-full" data-field="full_name" value=""
+          placeholder="填写${esc(cfg.dictFullLabel)}" maxlength="120"${canWrite ? "" : " disabled"}>
+        <select class="select fz-dict-src" data-field="source"${canWrite ? "" : " disabled"}>
+          ${fzDictSourceOptions("")}</select>
+        <span class="fz-dict-acts">${canWrite ? `<button class="btn btn-primary btn-sm" data-dict-add="${esc(u.code)}">登记</button>`
+          : `<span class="fz-dict-ro">未登记</span>`}</span>
+      </div>`).join("");
+
+  const emptyTip = !items.length && !used.length
+    ? `<div class="fz-hist-empty">库里还没有${esc(cfg.itemNoun)}记录，也没有字典词条${
+        canWrite ? "，可以在下面手动新增" : ""}。</div>`
+    : "";
+
+  return `
+    <p class="fz-hint" style="margin-top:0">字典把「英文简称」和「${esc(cfg.dictFullLabel)} / ${srcLabel}」对应起来（忽略大小写）。
+      修改后，所有在库格位、格子详情和搜索都会立即显示新的${esc(cfg.dictFullLabel)}；${srcLabel}有值时还会同步写回该简称的全部存取流水，
+      留空则不改动流水里已有的${srcLabel}。</p>
+    <div class="fz-dict-head">
+      <span>简称</span><span>${esc(cfg.dictFullLabel)}</span><span>${srcLabel}</span><span>操作</span>
+    </div>
+    <div class="fz-dict-list">
+      ${emptyTip}
+      ${regRows}
+      ${pendingRows}
+    </div>
+    ${canWrite ? `
+    <div class="fz-dict-addwrap">
+      <div class="fz-dict-addtitle">新增词条</div>
+      <div class="fz-dict-row fz-dict-manual">
+        <input class="input fz-dict-code-input" id="fzDictNewCode"
+          placeholder="简称，如 HeLa" maxlength="60">
+        <input class="input fz-dict-full" id="fzDictNewFull"
+          placeholder="${esc(cfg.dictFullLabel)}" maxlength="120">
+        <select class="select fz-dict-src" id="fzDictNewSrc">${fzDictSourceOptions("")}</select>
+        <span class="fz-dict-acts"><button class="btn btn-primary btn-sm" id="fzDictNewAdd">添加</button></span>
+      </div>
+    </div>` : ""}
+    <p class="fz-hint">共登记 <b>${items.length}</b> 条${
+      pending.length ? `，库内还有 <b>${pending.length}</b> 个简称未登记` : ""}。</p>`;
+}
+
+function fzDictBind(root) {
+  const refresh = async () => {
+    await fzDictLoad();     // 重新拉字典并刷新弹窗内容
+    fzLoad();               // 背后的网格同步换新（格位 tooltip 里的中文全称）
+  };
+  $$("[data-dict-save]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    const id = Number(btn.dataset.dictSave);
+    const row = btn.closest(".fz-dict-row");
+    if (!row) return;
+    const full_name = row.querySelector('[data-field="full_name"]').value.trim();
+    const source = row.querySelector('[data-field="source"]').value;
+    btn.disabled = true;
+    try {
+      await api(`/api/freeze/dict/${id}`, { method: "PUT", body: { full_name, source } });
+    } catch (e) {
+      toast(e.message, "error");
+      btn.disabled = false;
+      return;
+    }
+    toast("已保存，所有在库格位与流水已同步");
+    await refresh();
+  }));
+
+  $$("[data-dict-del]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    const id = Number(btn.dataset.dictDel);
+    const row = btn.closest(".fz-dict-row");
+    const code = row ? (row.querySelector(".fz-dict-code") || {}).firstChild : "";
+    const name = code && code.nodeType === 3 ? code.textContent.trim() : "";
+    if (!confirm(`从字典移除「${name || "这个简称"}」？\n\n格位里的简称和流水不受影响，只是不再显示中文全称。`)) return;
+    try {
+      await api(`/api/freeze/dict/${id}`, { method: "DELETE" });
+    } catch (e) {
+      toast(e.message, "error");
+      return;
+    }
+    toast("已从字典移除");
+    await refresh();
+  }));
+
+  $$("[data-dict-add]", root).forEach((btn) => btn.addEventListener("click", async () => {
+    const row = btn.closest(".fz-dict-row");
+    if (!row) return;
+    const code = btn.dataset.dictAdd;
+    const full_name = row.querySelector('[data-field="full_name"]').value.trim();
+    const source = row.querySelector('[data-field="source"]').value;
+    btn.disabled = true;
+    try {
+      await api("/api/freeze/dict", { method: "POST", body: { kind: FZ.kind, code, full_name, source } });
+    } catch (e) {
+      toast(e.message, "error");
+      btn.disabled = false;
+      return;
+    }
+    toast(`已登记「${code}」`);
+    await refresh();
+  }));
+
+  const addBtn = $("#fzDictNewAdd");
+  if (addBtn) addBtn.addEventListener("click", async () => {
+    const codeEl = $("#fzDictNewCode");
+    const code = codeEl ? codeEl.value.trim() : "";
+    if (!code) {
+      toast("请先填写简称", "error");
+      if (codeEl) codeEl.focus();
+      return;
+    }
+    const body = {
+      kind: FZ.kind,
+      code,
+      full_name: ($("#fzDictNewFull") || {}).value ? $("#fzDictNewFull").value.trim() : "",
+      source: ($("#fzDictNewSrc") || {}).value || "",
+    };
+    addBtn.disabled = true;
+    try {
+      await api("/api/freeze/dict", { method: "POST", body });
+    } catch (e) {
+      toast(e.message, "error");
+      addBtn.disabled = false;
+      return;
+    }
+    toast(`已添加「${code}」`);
+    await refresh();
+  });
+  const newCode = $("#fzDictNewCode");
+  if (newCode) newCode.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && addBtn) { e.preventDefault(); addBtn.click(); }
+  });
 }

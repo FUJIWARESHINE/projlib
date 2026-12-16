@@ -1497,6 +1497,8 @@ def api_freeze_boxes(query, _b):
         "sources": [{"key": k, "label": v} for k, v in db.SOURCES_BY_KIND[kind]],
         "react_species": [{"key": k, "label": v} for k, v in db.AB_REACT_SPECIES],
         "applications": [{"key": k, "label": v} for k, v in db.AB_APPLICATIONS],
+        # 细胞字典：前端用它把简称映射成中文全称（抗体库没有字典，固定空表）
+        "dict": db.list_freeze_dict(kind) if kind == "cell" else [],
     })
 
 
@@ -1642,6 +1644,93 @@ def api_freeze_batch(_q, body, ctx):
     except ValueError as exc:
         return fail(str(exc), 400)
     return ok(res)
+
+
+def api_freeze_slot_props(_q, body, bid, slot, ctx):
+    """修改抗体库某一格的抗体信息（写回该格全部流水并重算格位）。仅抗体库。"""
+    kind = db.freeze_box_kind(bid)
+    if kind is None:
+        return fail("盒子不存在", 404)
+    if kind != "ab":
+        return fail("只有抗体库支持编辑抗体信息", 400)
+    deny = _need_lib_write(ctx, kind)
+    if deny:
+        return deny
+    try:
+        db.update_ab_slot_props(bid, slot, body)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"box": db.freeze_box_detail(bid)})
+
+
+# ================================================================ 细胞字典
+# 简称（BMSC / A549…）→ 中文全称 + 来源。**只有细胞冻存有字典**（抗体库一个抗体只占一格，
+# 不需要改一处同步全库）。读：所有登录用户；写：与细胞冻存库权限一致（管理员 + 细胞岗）。
+# 改字典里的来源会同步写回该简称在细胞库里的全部流水（见 db._sync_dict_source）。
+def api_freeze_dict(query, _b):
+    """细胞字典：已登记词条 + 库里出现过的简称（含未登记的）。"""
+    try:
+        kind = db.freeze_kind(query.get("kind", ["cell"])[0])
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    if kind != "cell":
+        return fail("抗体库不需要字典，只有细胞冻存有细胞字典", 400)
+    return ok({
+        "kind": kind,
+        "items": db.list_freeze_dict(kind),
+        "used": db.list_freeze_used_names(kind),
+        "sources": [{"key": k, "label": v} for k, v in db.SOURCES_BY_KIND[kind]],
+        "meta": _lib_meta(kind),
+    })
+
+
+def api_freeze_dict_create(_q, body, ctx):
+    try:
+        kind = db.freeze_kind(body.get("kind"))
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    if kind != "cell":
+        return fail("抗体库不需要字典，只有细胞冻存有细胞字典", 400)
+    deny = _need_lib_write(ctx, kind)
+    if deny:
+        return deny
+    try:
+        entry = db.create_freeze_dict(kind, body)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"entry": entry})
+
+
+def api_freeze_dict_update(_q, body, did, ctx):
+    kind = db.freeze_dict_kind(did)
+    if kind is None:
+        return fail("词条不存在", 404)
+    if kind != "cell":
+        return fail("抗体库不需要字典，只有细胞冻存有细胞字典", 400)
+    deny = _need_lib_write(ctx, kind)
+    if deny:
+        return deny
+    try:
+        entry = db.update_freeze_dict(did, body)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    if entry is None:
+        return fail("词条不存在", 404)
+    return ok({"entry": entry})
+
+
+def api_freeze_dict_delete(_q, _b, did, ctx):
+    kind = db.freeze_dict_kind(did)
+    if kind is None:
+        return fail("词条不存在", 404)
+    if kind != "cell":
+        return fail("抗体库不需要字典，只有细胞冻存有细胞字典", 400)
+    deny = _need_lib_write(ctx, kind)
+    if deny:
+        return deny
+    if not db.delete_freeze_dict(did):
+        return fail("词条不存在", 404)
+    return ok(True)
 
 
 def api_update_settings(_q, body):
@@ -2078,7 +2167,13 @@ ROUTES = [
     ("POST", re.compile(r"^/api/freeze/events/batch$"), api_freeze_batch),
     ("PUT", re.compile(r"^/api/freeze/events/(\d+)$"), api_freeze_update_event),
     ("DELETE", re.compile(r"^/api/freeze/events/(\d+)$"), api_freeze_delete_event),
+    ("PUT", re.compile(r"^/api/freeze/boxes/(\d+)/slots/(\d+)/props$"), api_freeze_slot_props),
     ("GET", re.compile(r"^/api/freeze/search$"), api_freeze_search),
+    # ---- 细胞 / 抗体字典（简称 → 中文全称 + 来源）
+    ("GET", re.compile(r"^/api/freeze/dict$"), api_freeze_dict),
+    ("POST", re.compile(r"^/api/freeze/dict$"), api_freeze_dict_create),
+    ("PUT", re.compile(r"^/api/freeze/dict/(\d+)$"), api_freeze_dict_update),
+    ("DELETE", re.compile(r"^/api/freeze/dict/(\d+)$"), api_freeze_dict_delete),
     # ---- 消息中心（所有登录用户可用；按角色广播 + 各人各自的已读状态）
     ("GET", re.compile(r"^/api/notifications$"), api_notifications),
     ("POST", re.compile(r"^/api/notifications/read$"), api_notifications_read),
@@ -2130,7 +2225,9 @@ CTX_AWARE = {api_auth_me, api_create_month, api_month_detail,
              api_worklog_delete, api_worklog_summary,
              api_freeze_create_box, api_freeze_update_box, api_freeze_delete_box,
              api_freeze_add_event, api_freeze_update_event, api_freeze_delete_event,
-             api_freeze_batch}
+             api_freeze_batch,
+             api_freeze_slot_props,
+             api_freeze_dict_create, api_freeze_dict_update, api_freeze_dict_delete}
 
 # 启动自检：凡在 CTX_AWARE 里的处理函数，必须把 ctx 声明为关键字参数（不能占前三个位置）
 # 否则 _call 会因「位置参数 + 关键字参数」冲突抛 TypeError。
