@@ -338,6 +338,43 @@ CREATE TABLE IF NOT EXISTS freeze_dict(
   updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_freeze_dict_kind ON freeze_dict(kind);
+
+-- ================= 动物笼位（2026-12-25 新增） =================
+-- 固定笼位：大鼠 5×5＝25 笼（R-01…R-25），小鼠 6 列×7 行＝42 笼（M-01…M-42）。
+-- 笼位由 _seed_cages 按常量一次性铺齐，前端只改内容、不增删笼位。
+CREATE TABLE IF NOT EXISTS cages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL DEFAULT 'rat',      -- rat=大鼠笼 / mouse=小鼠笼
+  code TEXT NOT NULL DEFAULT '',         -- 笼号 R-01… / M-01…
+  strain TEXT DEFAULT '',                -- 品系 / 品类（如 SD 大鼠、C57BL/6J）
+  count INTEGER NOT NULL DEFAULT 0,      -- 只数
+  sex TEXT DEFAULT '',                   -- 性别 ♂ / ♀ / ♂♀
+  model TEXT DEFAULT '',                 -- 模型名称
+  status TEXT NOT NULL DEFAULT 'empty',  -- ok 在养 / wait 待取材 / obs 观察期 / empty 空笼
+  in_date TEXT DEFAULT '',               -- 入笼日期
+  model_date TEXT DEFAULT '',            -- 造模日期
+  plan TEXT DEFAULT '',                  -- 取材计划
+  keeper TEXT DEFAULT '',                -- 饲养人
+  last_change TEXT DEFAULT '',           -- 最近换笼日期
+  note TEXT DEFAULT '',
+  sort INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT,
+  updated_by TEXT DEFAULT '',
+  UNIQUE(kind, code)
+);
+CREATE INDEX IF NOT EXISTS ix_cages_kind ON cages(kind, sort, id);
+
+-- 笼位操作流水：入笼 / 编辑 / 换笼 / 取材 / 清空（按 id 倒序展示）
+CREATE TABLE IF NOT EXISTS cage_logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cage_id INTEGER NOT NULL,
+  action TEXT NOT NULL,                  -- in / edit / change / take / empty
+  note TEXT DEFAULT '',
+  user_id INTEGER DEFAULT 0,
+  user_name TEXT DEFAULT '',
+  created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_cage_logs_cage ON cage_logs(cage_id, id);
 """
 
 # ------------------------------------------------------------------ 路径
@@ -525,6 +562,7 @@ def init_db() -> None:
     with tx() as conn:
         conn.executescript(SCHEMA)
         _migrate(conn)
+        _seed_cages(conn)
 
 
 # ------------------------------------------------------------------ 项目
@@ -3565,3 +3603,412 @@ def freeze_dict_kind(did: int) -> str | None:
     with tx() as conn:
         row = conn.execute("SELECT kind FROM freeze_dict WHERE id=?", (int(did),)).fetchone()
     return freeze_kind(row["kind"]) if row else None
+
+
+# ================================================================ 动物笼位（2026-12-25）
+# 规格由用户指定：大鼠 5×5＝25 笼（R-01…R-25），小鼠 6 列×7 行＝42 笼（M-01…M-42）。
+# ★ 位移常量：要调网格只改 CAGE_KINDS + 前端 CAGE_LAYOUT；_seed_cages 幂等补位，
+#   已有笼位内容一律不动。
+CAGE_KINDS = [
+    ("rat", "大鼠笼", 5, 5, "R"),      # key, 名称, 列数, 行数, 笼号前缀
+    ("mouse", "小鼠笼", 6, 7, "M"),    # 小鼠 6 列 × 7 行 ＝ 42
+]
+CAGE_KIND_META = {
+    k: {"key": k, "label": label, "cols": cols, "rows": rows, "prefix": prefix}
+    for k, label, cols, rows, prefix in CAGE_KINDS
+}
+CAGE_STATUS = [("ok", "在养"), ("wait", "待取材"), ("obs", "观察期"), ("empty", "空笼")]
+CAGE_STATUS_LABEL = dict(CAGE_STATUS)
+CAGE_ACTION_LABEL = {
+    "in": "入笼", "edit": "编辑信息", "change": "换笼", "take": "取材", "empty": "清空笼位",
+    "care": "操作登记",
+}
+# 日常饲养护理动作（洗笼 / 消毒 / 换垫料 / 换水 / 换笼）：一次可多选，合并记一条 care 流水；
+# 另可由人员自由填写「其他操作」(custom, 最多 60 字)，与预设动作一起记入流水。
+# 空笼只能用预设的洗笼 / 消毒（自定义操作不限）；含 change 时更新「最近换笼」日期。
+CAGE_CARE = [
+    ("bedding", "换垫料"), ("water", "换水"), ("wash", "洗笼"),
+    ("disinfect", "消毒"), ("change", "换笼"),
+]
+CAGE_CARE_LABEL = dict(CAGE_CARE)
+CAGE_CARE_EMPTY_OK = ("wash", "disinfect")
+_CAGE_SEX = ("", "♂", "♀", "♂♀")
+_CAGE_FIELD_LABEL = {
+    "strain": "品系", "count": "只数", "sex": "性别", "model": "模型名称",
+    "in_date": "入笼日期", "model_date": "造模日期", "plan": "取材计划",
+    "keeper": "饲养人", "note": "备注",
+}
+
+
+def _seed_cages(conn) -> None:
+    """按固定规格补齐笼位行（幂等）：只插缺的笼号，已有笼位内容不动。"""
+    for kind, _label, cols, rows, prefix in CAGE_KINDS:
+        for i in range(1, cols * rows + 1):
+            code = f"{prefix}-{i:02d}"
+            conn.execute(
+                "INSERT OR IGNORE INTO cages(kind, code, sort, status) VALUES(?,?,?,?)",
+                (kind, code, i, "empty"))
+
+
+def _cage_public(row) -> dict:
+    d = dict(row)
+    st = d.get("status") or "empty"
+    if st not in CAGE_STATUS_LABEL:
+        st = "empty"
+    return {
+        "id": int(d["id"]),
+        "kind": d.get("kind") or "rat",
+        "code": d.get("code") or "",
+        "strain": d.get("strain") or "",
+        "count": int(d.get("count") or 0),
+        "sex": d.get("sex") or "",
+        "model": d.get("model") or "",
+        "status": st,
+        "status_label": CAGE_STATUS_LABEL[st],
+        "in_date": d.get("in_date") or "",
+        "model_date": d.get("model_date") or "",
+        "plan": d.get("plan") or "",
+        "keeper": d.get("keeper") or "",
+        "last_change": d.get("last_change") or "",
+        "note": d.get("note") or "",
+        "sort": int(d.get("sort") or 0),
+        "updated_at": d.get("updated_at") or "",
+        "updated_by": d.get("updated_by") or "",
+    }
+
+
+def _cage_summary(cages: list) -> dict:
+    out = {"total": 0, "used": 0, "animals": 0, "wait": 0, "empty": 0}
+    for c in cages:
+        kind = c["kind"]
+        if kind not in out:
+            out[kind] = {"total": 0, "used": 0, "animals": 0, "wait": 0, "empty": 0}
+        for bucket in (out, out[kind]):
+            bucket["total"] += 1
+            if c["status"] == "empty":
+                bucket["empty"] += 1
+            else:
+                bucket["used"] += 1
+                bucket["animals"] += int(c["count"] or 0)
+                if c["status"] == "wait":
+                    bucket["wait"] += 1
+    return out
+
+
+def list_cages() -> list:
+    """全部笼位（按 大鼠→小鼠、笼号顺序）。一次返回，前端直接铺满整页。"""
+    order = " ".join(f"WHEN '{k}' THEN {i}" for i, (k, *_r) in enumerate(CAGE_KINDS))
+    with tx() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM cages ORDER BY CASE kind {order} ELSE 99 END, sort, id"
+        ).fetchall()
+    return [_cage_public(r) for r in rows]
+
+
+def _cage_log(conn, cage_id: int, action: str, note: str, user=None) -> None:
+    user = user or {}
+    conn.execute(
+        "INSERT INTO cage_logs(cage_id, action, note, user_id, user_name, created_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (int(cage_id), action, str(note or "")[:300], int(user.get("id") or 0),
+         person_label(user) if (user and user.get("username")) else "", _now()))
+
+
+def _cage_text(payload: dict, key: str, cur: dict, maxlen: int) -> str:
+    if key not in payload:
+        return cur.get(key) or ""
+    v = str(payload.get(key) or "").strip()
+    if len(v) > maxlen:
+        raise ValueError(f"{_CAGE_FIELD_LABEL.get(key, key)}太长了（最多 {maxlen} 字）")
+    return v
+
+
+def _cage_count(payload: dict, cur: dict) -> int:
+    if "count" not in payload:
+        return int(cur.get("count") or 0)
+    raw = payload.get("count")
+    if raw is None or str(raw).strip() == "":
+        return 0
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError("只数必须是整数")
+    if n < 0:
+        raise ValueError("只数不能是负数")
+    if n > 999:
+        raise ValueError("只数过大（最多 999）")
+    return n
+
+
+def save_cage(cid: int, payload: dict, user=None) -> dict:
+    """保存笼位信息（新增 / 编辑 / 清空都走这里）。
+
+    自动记流水：
+      · 空笼 → 在养：入笼
+      · 在养 → 空笼：清空笼位
+      · 其它字段变化：编辑信息（note 里写明改了哪些项）
+    清空时把品系 / 只数 / 模型 / 日期 / 计划 / 饲养人 一并清掉，只留备注。
+    """
+    payload = payload or {}
+    with tx() as conn:
+        row = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
+        if not row:
+            raise LookupError("笼位不存在")
+        cur = _cage_public(row)
+        status = str(payload.get("status") if "status" in payload else cur["status"]).strip()
+        if status not in CAGE_STATUS_LABEL:
+            raise ValueError("笼位状态不合法")
+        new = {
+            "strain": _cage_text(payload, "strain", cur, 40),
+            "count": _cage_count(payload, cur),
+            "sex": _cage_text(payload, "sex", cur, 4),
+            "model": _cage_text(payload, "model", cur, 120),
+            "in_date": _cage_text(payload, "in_date", cur, 40),
+            "model_date": _cage_text(payload, "model_date", cur, 40),
+            "plan": _cage_text(payload, "plan", cur, 60),
+            "keeper": _cage_text(payload, "keeper", cur, 40),
+            "note": _cage_text(payload, "note", cur, 300),
+        }
+        if new["sex"] not in _CAGE_SEX:
+            raise ValueError("性别只能是 ♂ / ♀ / ♂♀")
+        if status == "empty":
+            # 清空：内容全部归零，备注保留用户本次填的（没填就清掉）
+            for k in ("strain", "model", "in_date", "model_date", "plan", "keeper"):
+                new[k] = ""
+            new["count"] = 0
+            new["sex"] = ""
+            if "note" not in payload:
+                new["note"] = ""
+            new["status"] = "empty"
+            last_change = ""
+        else:
+            new["status"] = status
+            if not new["strain"]:
+                raise ValueError("请填写品系 / 品类")
+            if new["count"] <= 0:
+                raise ValueError("非空笼位的只数需大于 0")
+            last_change = cur["last_change"]
+            if cur["status"] == "empty" and not last_change:
+                last_change = datetime.now().strftime("%Y-%m-%d")
+
+        changed = [k for k in _CAGE_FIELD_LABEL if new[k] != cur[k]]
+        status_changed = new["status"] != cur["status"]
+        if not changed and not status_changed:
+            return cur
+
+        if cur["status"] == "empty" and new["status"] != "empty":
+            action = "in"
+            note = f"入笼：{new['strain']} ×{new['count']} 只"
+            if new["model"]:
+                note += f"，{new['model']}"
+        elif cur["status"] != "empty" and new["status"] == "empty":
+            action = "empty"
+            note = f"清空笼位（原：{cur['strain']} ×{cur['count']} 只）"
+        else:
+            action = "edit"
+            parts = [_CAGE_FIELD_LABEL[k] for k in changed if k != "note"]
+            if status_changed:
+                parts.append(f"状态 {cur['status_label']} → {CAGE_STATUS_LABEL[new['status']]}")
+            note = "修改：" + "、".join(parts) if parts else "修改备注"
+
+        conn.execute(
+            "UPDATE cages SET strain=?, count=?, sex=?, model=?, status=?, in_date=?, "
+            "model_date=?, plan=?, keeper=?, last_change=?, note=?, updated_at=?, updated_by=? "
+            "WHERE id=?",
+            (new["strain"], new["count"], new["sex"], new["model"], new["status"],
+             new["in_date"], new["model_date"], new["plan"], new["keeper"], last_change,
+             new["note"], _now(), person_label(user) if (user and user.get("username")) else "",
+             int(cid)))
+        _cage_log(conn, cid, action, note, user)
+        fresh = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
+    return _cage_public(fresh)
+
+
+def change_cage(cid: int, payload: dict, user=None) -> dict:
+    """换笼登记：只把 last_change 记为今天，并追加一条「换笼」流水。"""
+    payload = payload or {}
+    note = str(payload.get("note") or "").strip()
+    if len(note) > 200:
+        raise ValueError("备注太长了（最多 200 字）")
+    with tx() as conn:
+        row = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
+        if not row:
+            raise LookupError("笼位不存在")
+        cur = _cage_public(row)
+        if cur["status"] == "empty":
+            raise ValueError("空笼位不需要换笼")
+        today = datetime.now().strftime("%Y-%m-%d")
+        conn.execute(
+            "UPDATE cages SET last_change=?, updated_at=?, updated_by=? WHERE id=?",
+            (today, _now(), person_label(user) if (user and user.get("username")) else "", int(cid)))
+        _cage_log(conn, cid, "change", note or "更换垫料与饮水，笼具消毒", user)
+        fresh = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
+    return _cage_public(fresh)
+
+
+def take_cage(cid: int, payload: dict, user=None) -> dict:
+    """取材登记：可选择本次取材数量（payload.count，缺省=全部）。
+
+    · 未取完（count < 当前只数）：只扣减只数，品系/模型/状态/饲养人等全部保留，
+      笼位继续显示剩余只数；记录「取材 N 只，剩余 M 只」。
+    · 全部取完：清空笼位回到空笼，备注记为「已取材，待消杀」。
+    """
+    payload = payload or {}
+    note = str(payload.get("note") or "").strip()
+    if len(note) > 200:
+        raise ValueError("备注太长了（最多 200 字）")
+    with tx() as conn:
+        row = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
+        if not row:
+            raise LookupError("笼位不存在")
+        cur = _cage_public(row)
+        if cur["status"] == "empty":
+            raise ValueError("空笼位没有动物可取材")
+        total = int(cur["count"] or 0)
+        if total <= 0:
+            raise ValueError("当前笼位只数为 0，无法取材")
+        raw = payload.get("count", None)
+        if raw is None or str(raw).strip() == "":
+            take_n = total
+        else:
+            try:
+                take_n = int(str(raw).strip())
+            except (TypeError, ValueError):
+                raise ValueError("取材数量必须是整数")
+            if take_n < 1:
+                raise ValueError("取材数量至少为 1")
+            if take_n > total:
+                raise ValueError(f"取材数量不能超过当前只数（{total} 只）")
+        remaining = total - take_n
+        summary = f"{cur['strain']} ×{total} 只"
+        if cur["model"]:
+            summary += f" · {cur['model']}"
+        updater = person_label(user) if (user and user.get("username")) else ""
+        if remaining <= 0:
+            log_note = "取材完成：" + summary + (f"；{note}" if note else "")
+            conn.execute(
+                "UPDATE cages SET strain='', count=0, sex='', model='', status='empty', "
+                "in_date='', model_date='', plan='', keeper='', last_change='', "
+                "note='已取材，待消杀', updated_at=?, updated_by=? WHERE id=?",
+                (_now(), updater, int(cid)))
+        else:
+            log_note = f"取材 {take_n} 只，剩余 {remaining} 只：{summary}" + (f"；{note}" if note else "")
+            conn.execute(
+                "UPDATE cages SET count=?, updated_at=?, updated_by=? WHERE id=?",
+                (remaining, _now(), updater, int(cid)))
+        _cage_log(conn, cid, "take", log_note, user)
+        fresh = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
+    return _cage_public(fresh)
+
+
+def care_cage(cid: int, payload: dict, user=None) -> dict:
+    """操作登记：预设动作（换垫料 / 换水 / 洗笼 / 消毒 / 换笼）可多选 + 人员自定义操作，
+    合并写一条 action='care'（标签「操作登记」）的流水。
+
+    · 至少要有一个预设动作或自定义操作（custom）；只有备注不算登记。
+    · 空笼位不能用预设的换垫料 / 换水 / 换笼；自定义操作不限。
+    · 选了「换笼」时把 last_change 记为今天（空笼不允许选换笼）。
+    · 所有动作都不改变笼位状态 / 动物信息。
+    """
+    payload = payload or {}
+    raw = payload.get("items")
+    if raw is None:
+        raw = []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise ValueError("操作列表不合法")
+    unknown = [str(x) for x in raw if str(x) not in CAGE_CARE_LABEL]
+    if unknown:
+        raise ValueError("不支持的操作：" + "、".join(unknown))
+    picked = {str(x) for x in raw}
+    items = [k for k, _lbl in CAGE_CARE if k in picked]
+    custom = str(payload.get("custom") or "").strip()
+    if len(custom) > 60:
+        raise ValueError("自定义操作太长了（最多 60 字）")
+    if not items and not custom:
+        raise ValueError("请至少选择一个或填写一个操作")
+    note = str(payload.get("note") or "").strip()
+    if len(note) > 200:
+        raise ValueError("备注太长了（最多 200 字）")
+    with tx() as conn:
+        row = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
+        if not row:
+            raise LookupError("笼位不存在")
+        cur = _cage_public(row)
+        if cur["status"] == "empty":
+            bad = [CAGE_CARE_LABEL[k] for k in items if k not in CAGE_CARE_EMPTY_OK]
+            if bad:
+                raise ValueError("空笼位不能登记：" + "、".join(bad))
+        today = datetime.now().strftime("%Y-%m-%d")
+        last_change = cur["last_change"]
+        if "change" in picked and cur["status"] != "empty":
+            last_change = today
+        conn.execute(
+            "UPDATE cages SET last_change=?, updated_at=?, updated_by=? WHERE id=?",
+            (last_change, _now(), person_label(user) if (user and user.get("username")) else "", int(cid)))
+        parts = [CAGE_CARE_LABEL[k] for k in items]
+        if custom:
+            parts.append(custom)
+        desc = "、".join(parts)
+        _cage_log(conn, cid, "care", desc + (f"；{note}" if note else ""), user)
+        fresh = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
+    return _cage_public(fresh)
+
+
+def _cage_log_public(row) -> dict:
+    d = dict(row)
+    act = d.get("action") or ""
+    ts = d.get("created_at") or ""
+    return {
+        "id": int(d["id"]),
+        "cage_id": int(d["cage_id"]),
+        "action": act,
+        "action_label": CAGE_ACTION_LABEL.get(act, act),
+        "note": d.get("note") or "",
+        "user_name": d.get("user_name") or "",
+        "created_at": ts,
+        "date": ts[:10],
+        "time": ts[11:16] if len(ts) >= 16 else "",
+    }
+
+
+def list_cage_logs(cid: int) -> list:
+    """某个笼位的操作流水（最新在前）。"""
+    with tx() as conn:
+        exists = conn.execute("SELECT 1 FROM cages WHERE id=?", (int(cid),)).fetchone()
+        if not exists:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM cage_logs WHERE cage_id=? ORDER BY id DESC LIMIT 100",
+            (int(cid),)).fetchall()
+    return [_cage_log_public(r) for r in rows]
+
+
+def update_cage_log(lid: int, payload: dict, user=None) -> dict:
+    """编辑一条饲养与操作记录（只改记录本身的类型 / 内容，不动笼位当前状态）。"""
+    payload = payload or {}
+    with tx() as conn:
+        row = conn.execute("SELECT * FROM cage_logs WHERE id=?", (int(lid),)).fetchone()
+        if not row:
+            raise LookupError("记录不存在")
+        old = dict(row)
+        action = str(payload.get("action") if "action" in payload else old.get("action")).strip()
+        if action not in CAGE_ACTION_LABEL:
+            raise ValueError("记录类型不合法")
+        note = str(payload.get("note") if "note" in payload else (old.get("note") or "")).strip()
+        if len(note) > 300:
+            raise ValueError("记录内容太长了（最多 300 字）")
+        conn.execute("UPDATE cage_logs SET action=?, note=? WHERE id=?",
+                     (action, note, int(lid)))
+        fresh = conn.execute("SELECT * FROM cage_logs WHERE id=?", (int(lid),)).fetchone()
+    return _cage_log_public(fresh)
+
+
+def delete_cage_log(lid: int) -> None:
+    """删除一条饲养与操作记录（不动笼位当前状态）。"""
+    with tx() as conn:
+        row = conn.execute("SELECT id FROM cage_logs WHERE id=?", (int(lid),)).fetchone()
+        if not row:
+            raise LookupError("记录不存在")
+        conn.execute("DELETE FROM cage_logs WHERE id=?", (int(lid),))

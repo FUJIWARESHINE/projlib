@@ -434,3 +434,18 @@ def can_edit_ab(user) -> bool:
 def can_edit_lib(user, kind: str) -> bool:
     """按库种类分派写权限（cell=细胞冻存 / ab=抗体库）。"""
     return can_edit_ab(user) if str(kind or "") == "ab" else can_edit_freeze(user)
+
+
+def can_edit_cage(user) -> bool:
+    """动物笼位的写入权限（2026-12-25 用户明确要求）。
+
+    - 管理员：可编辑
+    - 普通账号：岗位里含「动物」(animal) 即可（一人多平台也算）
+    - 其余岗位 / 只读岗位：只能查看
+    模块本身对所有登录用户可见。
+    """
+    if not user:
+        return False
+    if is_admin(user):
+        return True
+    return "animal" in user_platforms(user)

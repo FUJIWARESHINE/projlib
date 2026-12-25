@@ -1736,6 +1736,110 @@ def api_freeze_dict_delete(_q, _b, did, ctx):
 def api_update_settings(_q, body):
     return ok(db.update_settings(body))
 
+# ================================================================ 动物笼位（2026-12-25）
+# 所有登录用户可查看；只有管理员和「动物」岗位可写（auth.can_edit_cage）。
+# 笼位数量固定（大鼠 5×5、小鼠 6×7），没有新增 / 删除笼位的接口。
+def _need_cage_write(ctx):
+    user = (ctx or {}).get("user") or {}
+    if auth.can_edit_cage(user):
+        return None
+    return fail("只有管理员和「动物」岗位可以编辑动物笼位", 403)
+
+
+def api_cages_list(_q, _b, ctx):
+    user = (ctx or {}).get("user") or {}
+    cages = db.list_cages()
+    return ok({
+        "kinds": [dict(db.CAGE_KIND_META[k]) for k, *_r in db.CAGE_KINDS],
+        "statuses": [{"key": k, "label": v} for k, v in db.CAGE_STATUS],
+        "cages": cages,
+        "summary": db._cage_summary(cages),
+        "can_edit": auth.can_edit_cage(user),
+        "today": db._now()[:10],
+    })
+
+
+def api_cage_logs(_q, _b, cid):
+    return ok({"logs": db.list_cage_logs(cid)})
+
+
+def api_cage_save(_q, body, cid, ctx):
+    deny = _need_cage_write(ctx)
+    if deny:
+        return deny
+    try:
+        cage = db.save_cage(cid, body or {}, (ctx or {}).get("user"))
+    except LookupError as exc:
+        return fail(str(exc), 404)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"cage": cage})
+
+
+def api_cage_change(_q, body, cid, ctx):
+    deny = _need_cage_write(ctx)
+    if deny:
+        return deny
+    try:
+        cage = db.change_cage(cid, body or {}, (ctx or {}).get("user"))
+    except LookupError as exc:
+        return fail(str(exc), 404)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"cage": cage})
+
+
+def api_cage_take(_q, body, cid, ctx):
+    deny = _need_cage_write(ctx)
+    if deny:
+        return deny
+    try:
+        cage = db.take_cage(cid, body or {}, (ctx or {}).get("user"))
+    except LookupError as exc:
+        return fail(str(exc), 404)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"cage": cage})
+
+
+
+
+def api_cage_care(_q, body, cid, ctx):
+    deny = _need_cage_write(ctx)
+    if deny:
+        return deny
+    try:
+        cage = db.care_cage(cid, body or {}, (ctx or {}).get("user"))
+    except LookupError as exc:
+        return fail(str(exc), 404)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"cage": cage})
+
+
+def api_cage_log_update(_q, body, lid, ctx):
+    deny = _need_cage_write(ctx)
+    if deny:
+        return deny
+    try:
+        log = db.update_cage_log(lid, body or {}, (ctx or {}).get("user"))
+    except LookupError as exc:
+        return fail(str(exc), 404)
+    except ValueError as exc:
+        return fail(str(exc), 400)
+    return ok({"log": log})
+
+
+def api_cage_log_delete(_q, body, lid, ctx):
+    deny = _need_cage_write(ctx)
+    if deny:
+        return deny
+    try:
+        db.delete_cage_log(lid)
+    except LookupError as exc:
+        return fail(str(exc), 404)
+    return ok(True)
+
 
 def api_open(_q, body):
     path = body.get("path") or ""
@@ -2170,6 +2274,15 @@ ROUTES = [
     ("PUT", re.compile(r"^/api/freeze/boxes/(\d+)/slots/(\d+)/props$"), api_freeze_slot_props),
     ("GET", re.compile(r"^/api/freeze/search$"), api_freeze_search),
     # ---- 细胞 / 抗体字典（简称 → 中文全称 + 来源）
+    # ---- 动物笼位（2026-12-25）：所有登录用户可看，管理员 + 动物岗位可写
+    ("GET", re.compile(r"^/api/cages$"), api_cages_list),
+    ("GET", re.compile(r"^/api/cages/(\d+)/logs$"), api_cage_logs),
+    ("PUT", re.compile(r"^/api/cages/(\d+)$"), api_cage_save),
+    ("POST", re.compile(r"^/api/cages/(\d+)/change$"), api_cage_change),
+    ("POST", re.compile(r"^/api/cages/(\d+)/take$"), api_cage_take),
+    ("POST", re.compile(r"^/api/cages/(\d+)/care$"), api_cage_care),
+    ("PUT", re.compile(r"^/api/cage-logs/(\d+)$"), api_cage_log_update),
+    ("DELETE", re.compile(r"^/api/cage-logs/(\d+)$"), api_cage_log_delete),
     ("GET", re.compile(r"^/api/freeze/dict$"), api_freeze_dict),
     ("POST", re.compile(r"^/api/freeze/dict$"), api_freeze_dict_create),
     ("PUT", re.compile(r"^/api/freeze/dict/(\d+)$"), api_freeze_dict_update),
@@ -2227,7 +2340,9 @@ CTX_AWARE = {api_auth_me, api_create_month, api_month_detail,
              api_freeze_add_event, api_freeze_update_event, api_freeze_delete_event,
              api_freeze_batch,
              api_freeze_slot_props,
-             api_freeze_dict_create, api_freeze_dict_update, api_freeze_dict_delete}
+             api_freeze_dict_create, api_freeze_dict_update, api_freeze_dict_delete,
+             api_cages_list, api_cage_save, api_cage_change, api_cage_take, api_cage_care,
+             api_cage_log_update, api_cage_log_delete}
 
 # 启动自检：凡在 CTX_AWARE 里的处理函数，必须把 ctx 声明为关键字参数（不能占前三个位置）
 # 否则 _call 会因「位置参数 + 关键字参数」冲突抛 TypeError。
