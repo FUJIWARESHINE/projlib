@@ -1161,6 +1161,13 @@ function savedView() {
   const allowed = navItems().map((n) => n.key);
   return allowed.includes(v) ? v : "dashboard";
 }
+function setViewHeader(view) {
+  const [t, sub] = TITLES[view] || ["", ""];
+  const title = $("#pageTitle");
+  const subEl = $("#pageSub");
+  if (title) title.textContent = t;
+  if (subEl) subEl.textContent = sub;
+}
 
 async function go(view) {
   state.view = view;
@@ -1168,9 +1175,7 @@ async function go(view) {
   if (!allowed.includes(view)) view = "dashboard", state.view = view;
   savePref(VIEW_PREF_KEY, state.view);
   renderNav();
-  const [t, sub] = TITLES[view] || ["", ""];
-  $("#pageTitle").textContent = t;
-  $("#pageSub").textContent = sub;
+  setViewHeader(view);
   $("#topActions").innerHTML = "";
   const view$ = $("#view");
   view$.innerHTML = '<div class="loading">加载中…</div>';
@@ -1195,6 +1200,10 @@ async function loadTypes() {
 
 async function boot() {
   bindTheme();
+  // 首帧同步显示上次所在页面的标题，避免等接口时先闪一下「仪表盘」；
+  // auth/me 回来后再按当前账号权限校正（无权限会落回仪表盘）。
+  const preView = loadPref(VIEW_PREF_KEY, "dashboard");
+  setViewHeader(TITLES[preView] ? preView : "dashboard");
   try {
     const me = await api("/api/auth/me");
     state.me = me.data.user;
@@ -1202,6 +1211,9 @@ async function boot() {
     location.href = "/login.html";
     return;
   }
+  const startView = savedView();
+  state.view = startView;
+  setViewHeader(startView);
   renderNav();
   renderUserBox();
   const bell = $("#notifBell");
@@ -1213,7 +1225,7 @@ async function boot() {
   } catch (e) {
     toast(e.message, "error");
   }
-  go(savedView());
+  go(startView);
   // 消息中心：登录后拉一次（有未读的入库通知就弹流光横幅），之后定时轮询
   await loadNotifications({ popup: true });
   startNotifPolling();
