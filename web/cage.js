@@ -799,7 +799,8 @@ function cgClearDialog(c) {
     body: `
       <div class="cg-danger-box">
         <b>确定清空这个笼位吗？</b>品系、只数、模型、日期、取材计划、饲养人与备注都会清掉，
-        笼位回到「空笼」。<br>当前：<b>${esc(c.strain)} ×${c.count} 只${c.model ? " · " + esc(c.model) : ""}</b>
+        <b>「饲养与操作记录」也会一并清空且不可恢复</b>，笼位回到「空笼」。
+        <br>当前：<b>${esc(c.strain)} ×${c.count} 只${c.model ? " · " + esc(c.model) : ""}</b>
       </div>`,
     footer: `<button class="btn btn-ghost" data-close>取消</button>
              <button class="btn btn-danger-solid" id="cgClearSave">确认清空</button>`,

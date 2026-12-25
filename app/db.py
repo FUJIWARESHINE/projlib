@@ -3745,9 +3745,9 @@ def save_cage(cid: int, payload: dict, user=None) -> dict:
 
     自动记流水：
       · 空笼 → 在养：入笼
-      · 在养 → 空笼：清空笼位
       · 其它字段变化：编辑信息（note 里写明改了哪些项）
-    清空时把品系 / 只数 / 模型 / 日期 / 计划 / 饲养人 一并清掉，只留备注。
+    清空（非空 → 空笼）时把品系 / 只数 / 模型 / 日期 / 计划 / 饲养人 一并清掉，
+    只留备注（没填则清空），并且**连同该笼位的全部饲养与操作记录一起删除**。
     """
     payload = payload or {}
     with tx() as conn:
@@ -3802,8 +3802,9 @@ def save_cage(cid: int, payload: dict, user=None) -> dict:
             if new["model"]:
                 note += f"，{new['model']}"
         elif cur["status"] != "empty" and new["status"] == "empty":
-            action = "empty"
-            note = f"清空笼位（原：{cur['strain']} ×{cur['count']} 只）"
+            # 清空笼位：连同全部饲养与操作记录一起清掉，不留「清空笼位」流水
+            action = None
+            note = ""
         else:
             action = "edit"
             parts = [_CAGE_FIELD_LABEL[k] for k in changed if k != "note"]
@@ -3819,7 +3820,10 @@ def save_cage(cid: int, payload: dict, user=None) -> dict:
              new["in_date"], new["model_date"], new["plan"], new["keeper"], last_change,
              new["note"], _now(), person_label(user) if (user and user.get("username")) else "",
              int(cid)))
-        _cage_log(conn, cid, action, note, user)
+        if action is None:
+            conn.execute("DELETE FROM cage_logs WHERE cage_id=?", (int(cid),))
+        else:
+            _cage_log(conn, cid, action, note, user)
         fresh = conn.execute("SELECT * FROM cages WHERE id=?", (int(cid),)).fetchone()
     return _cage_public(fresh)
 
