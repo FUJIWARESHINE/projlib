@@ -1122,6 +1122,7 @@ function bindUserMenu() {
     ev.stopPropagation();
     close();
     try { await api("/api/auth/logout", { method: "POST", body: {} }); } catch (e) { /* 忽略 */ }
+    savePref(VIEW_PREF_KEY, "");
     location.href = "/login.html";
   }));
   if (!_ubDocBound) {
@@ -1152,10 +1153,20 @@ const TITLES = {
   settings: ["设置", "导出目录与数据维护"],
 };
 
+/* 刷新页面后回到上次查看的页面：记 localStorage["projlib.view"]；
+   退出 / 切换账号时清空，避免下个账号沿用上一个账号的页面。 */
+const VIEW_PREF_KEY = "view";
+function savedView() {
+  const v = loadPref(VIEW_PREF_KEY, "");
+  const allowed = navItems().map((n) => n.key);
+  return allowed.includes(v) ? v : "dashboard";
+}
+
 async function go(view) {
   state.view = view;
   const allowed = navItems().map((n) => n.key);
   if (!allowed.includes(view)) view = "dashboard", state.view = view;
+  savePref(VIEW_PREF_KEY, state.view);
   renderNav();
   const [t, sub] = TITLES[view] || ["", ""];
   $("#pageTitle").textContent = t;
@@ -1202,7 +1213,7 @@ async function boot() {
   } catch (e) {
     toast(e.message, "error");
   }
-  go("dashboard");
+  go(savedView());
   // 消息中心：登录后拉一次（有未读的入库通知就弹流光横幅），之后定时轮询
   await loadNotifications({ popup: true });
   startNotifPolling();
